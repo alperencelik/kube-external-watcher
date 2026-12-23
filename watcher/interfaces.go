@@ -130,7 +130,9 @@ type ResourceConfig struct {
 	// specific resource. If zero, the global default is used. A value below
 	// one millisecond is an error: the watcher logs it and uses the default.
 	// Use metav1.Duration in your CRD. A time.Duration field reads 30 as 30
-	// nanoseconds.
+	// nanoseconds. Also add a validation pattern to the field: one value that
+	// Go cannot parse, such as "30" or "1d", stops the informer for all CRs
+	// of the kind. See docs/example-implementation.md for the pattern.
 	PollInterval time.Duration
 
 	// ResourceKey is the external resource identifier passed to

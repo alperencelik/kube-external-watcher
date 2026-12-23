@@ -8,7 +8,7 @@ Currently there is only watcher/ package, which contains all core logic. The mai
 - `ResourceStatusUpdater` — Optional. `UpdateResourceStatus` runs after each successful fetch, with or without drift. Your controller must ignore status-only updates, or each poll starts a reconcile. See [Update the CR status on each poll](example-implementation.md#optional-update-the-cr-status-on-each-poll).
 - `StateComparator` — `HasDrifted(desired, actual any) (bool, error)`. Receives two same-shaped values (transform is applied upstream by the fetcher for type conversion) and determines if drift occurred. Returns a bool and an error (error = unable to compare, do not trigger reconciliation, but log the error). The default comparator returns an error if the two values have different Go types, for example `State` and `*State`.
 - `WatcherManager` — `Register(key, ResourceConfig)`, `Unregister(key)`, `IsRegistered(key) bool`.
-- `ResourceConfig` — Per-resource config. `PollInterval` (zero = global default). Use `metav1.Duration` for this field in your CRD. With `time.Duration`, `30` means 30 nanoseconds. The watcher logs an error for a value below 1 millisecond and uses the default.
+- `ResourceConfig` — Per-resource config. `PollInterval` (zero = global default). Use `metav1.Duration` for this field in your CRD. With `time.Duration`, `30` means 30 nanoseconds. The watcher logs an error for a value below 1 millisecond and uses the default. Also add a validation pattern to the field, or one bad value stops the informer for all CRs of the kind. See [Define your CRD types](example-implementation.md#1-define-your-crd-types).
 
 ### ExternalWatcher (watcher/watcher.go)
 
@@ -40,8 +40,8 @@ The informer event handler is set up in `Start()` via `cache.GetInformer()`. Thi
 One goroutine per registered resource:
 
 1. Initial poll after a short random delay, so that a restart does not call the external API for all resources at once. The delay is at most 3 seconds with the default `WithPollJitter`. A higher factor spreads the calls more. A factor of 0 removes the delay.
-2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted.
-3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit.
+2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted. If `GetDesiredState` returns `nil, nil`, the poll skips the transform and the comparison.
+3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit. The same limit and log apply to `IsResourceReadyToWatch` in auto-register. If that call hangs in an event handler, no resource gets its events.
 4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues.
 5. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A fetcher that never returns the sentinel behaves as before.
 

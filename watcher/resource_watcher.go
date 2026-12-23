@@ -61,6 +61,10 @@ type resourceWatcher struct {
 	mu           sync.Mutex
 	pollInterval time.Duration
 
+	// rejectedInterval is the last invalid interval that doRegister logged,
+	// or zero. The mutex of ExternalWatcher guards it.
+	rejectedInterval time.Duration
+
 	// intervalChanged wakes up run after pollInterval changed.
 	intervalChanged chan struct{}
 
@@ -264,7 +268,8 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	// One limit for the whole poll, not one per call: the external resource
 	// can still need its context after the fetch, for example to read a body.
-	ctx, cancel := withTimeout(ctx, rw.pollTimeout, rw.logger)
+	ctx, cancel := withTimeout(ctx, rw.pollTimeout, rw.logger,
+		"the poll still runs at twice the poll timeout, and the next poll waits for it. Does a fetcher method ignore its context?")
 	defer cancel()
 
 	desired, err := rw.fetcher.GetDesiredState(ctx, rw.key)

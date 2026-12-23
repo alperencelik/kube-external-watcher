@@ -304,7 +304,8 @@ func (w *ExternalWatcher) startReadinessRetry(ctx context.Context, key types.Nam
 // informer handlers, where a call that hangs blocks the events of all
 // resources.
 func (w *ExternalWatcher) isReady(ctx context.Context, key types.NamespacedName) bool {
-	ctx, cancel := withTimeout(ctx, w.pollTimeout, w.logger.WithValues("resource", key.String()))
+	ctx, cancel := withTimeout(ctx, w.pollTimeout, w.logger.WithValues("resource", key.String()),
+		"IsResourceReadyToWatch still runs at twice the poll timeout, this can block the events of all resources. Does it ignore its context?")
 	defer cancel()
 	return w.fetcher.IsResourceReadyToWatch(ctx, key)
 }

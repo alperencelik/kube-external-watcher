@@ -28,7 +28,9 @@ type Option func(*ExternalWatcher)
 // Per-resource intervals in ResourceConfig take precedence.
 //
 // Non-positive values are ignored — a zero interval (easy to pass from an
-// unset config field) would spin every watcher goroutine.
+// unset config field) would spin every watcher goroutine. A positive value
+// below one millisecond is an error: Start logs it, and the watcher uses
+// DefaultPollInterval.
 func WithDefaultPollInterval(d time.Duration) Option {
 	return func(w *ExternalWatcher) {
 		if d <= 0 {
@@ -74,16 +76,17 @@ func WithPollTimeout(d time.Duration) Option {
 }
 
 // withTimeout is context.WithTimeout, where a non-positive d means no limit.
-// It also logs an error if the work still runs at twice the limit, because
-// nothing else would show that a fetcher method ignores its context.
-func withTimeout(ctx context.Context, d time.Duration, logger logr.Logger) (context.Context, context.CancelFunc) {
+// It also logs stuckMsg as an error if the work still runs at twice the limit,
+// because nothing else would show that a fetcher method ignores its context.
+func withTimeout(ctx context.Context, d time.Duration, logger logr.Logger, stuckMsg string) (context.Context, context.CancelFunc) {
 	if d <= 0 {
 		return ctx, func() {}
 	}
 	ctx, cancel := context.WithTimeout(ctx, d)
-	stuck := time.AfterFunc(2*d, func() {
-		logger.Error(nil, "a fetcher method ignores its context and still runs, this resource is not watched until it returns",
-			"pollTimeout", d.String())
+	// 2*d is negative if d is too large to double. The timer would then fire
+	// immediately, so use d itself.
+	stuck := time.AfterFunc(max(d, 2*d), func() {
+		logger.Error(nil, stuckMsg, "pollTimeout", d.String())
 	})
 	return ctx, func() {
 		stuck.Stop()

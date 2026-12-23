@@ -110,6 +110,10 @@ func (w *ExternalWatcher) Start(ctx context.Context, queue workqueue.TypedRateLi
 	w.started = true
 	w.ctx = ctx
 	w.queue = queue
+	if w.defaultPollInterval < minPollInterval {
+		w.logger.Error(nil, "default poll interval is too short, using the built-in default. Does the value have the right unit?",
+			"pollInterval", w.defaultPollInterval.String(), "default", DefaultPollInterval.String())
+	}
 	w.mu.Unlock()
 
 	if w.autoRegister != nil {
@@ -181,21 +185,25 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 	defer w.mu.Unlock()
 
 	pollInterval := w.defaultPollInterval
+	if pollInterval < minPollInterval {
+		pollInterval = DefaultPollInterval // Start logs the invalid default
+	}
+	existing, registered := w.watchers[key]
 	// Use config.PollInterval if set and valid. Otherwise, use the default.
+	var rejected time.Duration
 	if config.PollInterval >= minPollInterval {
 		pollInterval = config.PollInterval
-	} else if config.PollInterval != 0 {
-		w.logger.Error(nil, "poll interval is too short, using the default. Does the value have the right unit?",
-			"resource", key.String(), "pollInterval", config.PollInterval.String(), "default", pollInterval.String())
+	} else {
+		rejected = config.PollInterval
 	}
-	// A directly constructed watcher can have no default at all.
-	if pollInterval < minPollInterval {
-		w.logger.Error(nil, "default poll interval is too short, using the built-in default. Does the value have the right unit?",
-			"resource", key.String(), "pollInterval", pollInterval.String(), "default", DefaultPollInterval.String())
-		pollInterval = DefaultPollInterval
+	// Reconcilers call Register each time, so log an invalid value only once.
+	if rejected != 0 && (!registered || existing.rejectedInterval != rejected) {
+		w.logger.Error(nil, "poll interval is too short, using the default. Does the value have the right unit?",
+			"resource", key.String(), "pollInterval", rejected.String(), "default", pollInterval.String())
 	}
 
-	if existing, ok := w.watchers[key]; ok {
+	if registered {
+		existing.rejectedInterval = rejected
 		// ResourceKey changes when the CR points at a recreated external
 		// resource; dropping it here would poll the old one forever.
 		existing.updateConfig(config.ResourceKey, pollInterval)
@@ -208,6 +216,7 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 		w.fetcher, w.comparator, w.logger.WithValues("resource", key.String()),
 		w.metrics)
 	rw.pollTimeout = w.pollTimeout
+	rw.rejectedInterval = rejected
 	if w.autoRegister != nil {
 		rw.resolveKey = func(ctx context.Context) (any, error) {
 			return w.latestResourceKey(ctx, key)
@@ -298,7 +307,8 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 //
 // The watcher clears the entry when a later poll finds the states matching
 // again. Until that poll, a reconcile for any other reason also sees the
-// drift, even if it is already fixed. It also clears the entry when the
+// drift, even if it is already fixed. It also clears the entry when a poll
+// finds the resource but GetDesiredState returned nil, nil, and when the
 // ResourceKey changes, because the drift was about the previous external
 // resource. Goroutine-safe.
 func (w *ExternalWatcher) LastDrift(key types.NamespacedName) (DriftInfo, bool) {

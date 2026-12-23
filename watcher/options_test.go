@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -38,7 +39,7 @@ func TestWithPollTimeout(t *testing.T) {
 		t.Errorf("default pollTimeout = %v, want %v", got, DefaultPollTimeout)
 	}
 	w := NewExternalWatcher(&testFetcher{}, WithPollTimeout(0))
-	ctx, cancel := withTimeout(t.Context(), w.pollTimeout, logr.Discard())
+	ctx, cancel := withTimeout(t.Context(), w.pollTimeout, logr.Discard(), "")
 	defer cancel()
 	if _, limited := ctx.Deadline(); limited {
 		t.Error("expected no deadline when the timeout is disabled")
@@ -46,38 +47,54 @@ func TestWithPollTimeout(t *testing.T) {
 }
 
 // Go can't stop a call that ignores its context. Then polling ends for the
-// resource, so at least the logs must say it.
+// resource, or events stop for all resources, so at least the logs must say it.
 func TestWithPollTimeout_LogsCallThatIgnoresContext(t *testing.T) {
+	const pollMsg, readyMsg = "the poll still runs", "IsResourceReadyToWatch still runs"
+	key := types.NamespacedName{Namespace: "default", Name: "slow"}
+	poll := func(ctx context.Context, w *ExternalWatcher) { w.watchers[key].poll(ctx) }
+	checkReady := func(ctx context.Context, w *ExternalWatcher) { w.isReady(ctx, key) }
+	atDeadline := func(ctx context.Context) { <-ctx.Done() }
+	sleep := func(d time.Duration) func(context.Context) {
+		return func(context.Context) { time.Sleep(d) }
+	}
 	tests := []struct {
-		name string
-		call func(ctx context.Context)
-		want int
+		name    string
+		timeout time.Duration
+		run     func(ctx context.Context, w *ExternalWatcher)
+		call    func(ctx context.Context)
+		want    string // empty means no log
 	}{
-		{"returns at the deadline", func(ctx context.Context) { <-ctx.Done() }, 0},
-		{"ignores the context", func(context.Context) { time.Sleep(10 * time.Minute) }, 1},
+		{"poll returns at the deadline", time.Minute, poll, atDeadline, ""},
+		{"poll ignores the context", time.Minute, poll, sleep(10 * time.Minute), pollMsg},
+		{"readiness check returns at the deadline", time.Minute, checkReady, atDeadline, ""},
+		{"readiness check ignores the context", time.Minute, checkReady, sleep(10 * time.Minute), readyMsg},
+		{"timeout is too large to double", math.MaxInt64, poll, sleep(time.Second), ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var logs []string
-				logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
-				fetcher := &ctxFetcher{onFetch: tt.call}
-				w := NewExternalWatcher(fetcher, WithLogger(logger), WithPollTimeout(time.Minute))
-				key := types.NamespacedName{Namespace: "default", Name: "slow"}
+				logger := funcr.New(func(_, args string) {
+					if strings.Contains(args, "twice the poll timeout") {
+						logs = append(logs, args)
+					}
+				}, funcr.Options{})
+				w := NewExternalWatcher(&ctxFetcher{onFetch: tt.call, onReady: tt.call},
+					WithLogger(logger), WithPollTimeout(tt.timeout))
 				w.Register(key, ResourceConfig{ResourceKey: "rk"})
 
-				w.watchers[key].poll(t.Context())
+				tt.run(t.Context(), w)
 				time.Sleep(time.Hour)
 				synctest.Wait()
 
-				got := 0
-				for _, l := range logs {
-					if strings.Contains(l, "ignores its context") && strings.Contains(l, "default/slow") {
-						got++
+				if tt.want == "" {
+					if len(logs) != 0 {
+						t.Errorf("expected no log, got: %v", logs)
 					}
+					return
 				}
-				if got != tt.want {
-					t.Errorf("logged %d times, want %d: %v", got, tt.want, logs)
+				if len(logs) != 1 || !strings.Contains(logs[0], tt.want) || !strings.Contains(logs[0], "default/slow") {
+					t.Errorf("expected one log with %q for default/slow, got: %v", tt.want, logs)
 				}
 			})
 		})
