@@ -49,6 +49,8 @@ For auto-registered resources, the poll first re-reads the CR from the cache and
 
 The `ResourceKey` can change while a poll runs. The watcher then discards the result of that poll. This rule applies to both modes. The next poll uses the new key.
 
+The `PollInterval` can also change at any time. The new value applies immediately, and not after the old interval ends.
+
 `LastDrift` never reports drift about a previous `ResourceKey`. A key change clears the recorded drift.
 
 ### Event Bridge
