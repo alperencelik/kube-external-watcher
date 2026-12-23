@@ -15,9 +15,9 @@ const DefaultPollInterval = 30 * time.Second
 
 // DefaultPollJitter is the default jitter factor applied to poll
 // intervals. Each sleep is stretched by a random amount in
-// [0, factor*interval), so watchers registered at the same time
-// (e.g. during startup cache sync) drift apart instead of hitting
-// the external API in synchronized bursts.
+// [0, factor*interval), and the first poll waits for a random part of that
+// time. So watchers registered at the same time (e.g. during startup
+// cache sync) don't hit the external API in synchronized bursts.
 const DefaultPollJitter = 0.1
 
 // Option is a functional option for configuring an ExternalWatcher.
@@ -39,8 +39,12 @@ func WithDefaultPollInterval(d time.Duration) Option {
 
 // WithPollJitter sets the jitter factor applied to every poll sleep.
 // The effective sleep is a random duration in
-// [interval, interval+factor*interval). Defaults to DefaultPollJitter;
-// pass 0 to disable jitter and poll on exact intervals.
+// [interval, interval+factor*interval). The first poll starts after a random
+// delay in [0, factor*interval), where interval counts as at most
+// DefaultPollInterval: up to 3 seconds with the default factor. Use a higher
+// factor to spread the calls at startup over more time. Defaults to
+// DefaultPollJitter; pass 0 to disable jitter, poll on exact intervals and
+// start the first poll immediately.
 func WithPollJitter(factor float64) Option {
 	return func(w *ExternalWatcher) {
 		if factor < 0 {

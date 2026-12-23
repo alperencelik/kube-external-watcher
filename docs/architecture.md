@@ -37,7 +37,7 @@ The informer event handler is set up in `Start()` via `cache.GetInformer()`. Thi
 
 One goroutine per registered resource:
 
-1. Initial poll on start.
+1. Initial poll after a short random delay, so that a restart does not call the external API for all resources at once. The delay is at most 3 seconds with the default `WithPollJitter`. A higher factor spreads the calls more. A factor of 0 removes the delay.
 2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted.
 3. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues.
 4. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A fetcher that never returns the sentinel behaves as before.

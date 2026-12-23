@@ -156,24 +156,34 @@ func (rw *resourceWatcher) clearLastDrift() {
 }
 
 func (rw *resourceWatcher) run(ctx context.Context) {
-	// Perform an initial fetch immediately on start.
-	rw.poll(ctx)
-
+	delay := rw.initialDelay()
 	for {
-		interval := rw.currentPollInterval()
-		if rw.jitter > 0 {
-			// wait.Jitter treats a non-positive factor as 1.0, so only
-			// call it when jitter is actually enabled.
-			interval = wait.Jitter(interval, rw.jitter)
-		}
 		select {
 		case <-ctx.Done():
 			return
 		// time.After instead of ticker for dynamic intervals
-		case <-time.After(interval):
+		case <-time.After(delay):
 			rw.poll(ctx)
 		}
+		delay = rw.currentPollInterval()
+		if rw.jitter > 0 {
+			// wait.Jitter treats a non-positive factor as 1.0, so only
+			// call it when jitter is actually enabled.
+			delay = wait.Jitter(delay, rw.jitter)
+		}
 	}
+}
+
+// initialDelay returns a random delay for the first poll. At startup all
+// resources are registered at almost the same time, and without a delay each
+// of them would call the external API at once. DefaultPollInterval caps the
+// delay, so that a resource with a long interval doesn't wait long for it.
+func (rw *resourceWatcher) initialDelay() time.Duration {
+	if rw.jitter <= 0 {
+		return 0
+	}
+	base := min(rw.currentPollInterval(), DefaultPollInterval)
+	return wait.Jitter(base, rw.jitter) - base
 }
 
 // updateStatus runs the optional status callback. Like an error, a panic in
