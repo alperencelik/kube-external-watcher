@@ -220,6 +220,18 @@ func waitForRetryDone(t *testing.T, w *ExternalWatcher, key types.NamespacedName
 	}
 }
 
+// waitFor polls cond until it is true or the timeout expires.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // startTestWatcher marks the watcher as started with the given queue so
 // Register spawns goroutines that enqueue onto it.
 func startTestWatcher(t *testing.T, w *ExternalWatcher, q workqueue.TypedRateLimitingInterface[reconcile.Request]) context.CancelFunc {
@@ -1122,6 +1134,122 @@ func TestAutoRegister_NotFoundOnStaleKeyFollowsLatestObject(t *testing.T) {
 	if _, ok := w.LastDrift(key); ok {
 		t.Error("expected no drift to be recorded for a stale key")
 	}
+}
+
+// A controller can clear the ID before it provisions the resource again. If a
+// filter drops those status updates, only the poll can notice.
+func TestAutoRegister_ClearedIDWaitsUntilReady(t *testing.T) {
+	w, fi := setupTestWatcherWithFilter(t, func(obj client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: obj.(*corev1.ConfigMap).Data["id"]}
+	}, EventFilter{
+		Update: func(_, _ client.Object) bool { return false },
+	})
+	key := types.NamespacedName{Namespace: "default", Name: "reprovisioned"}
+	fetcher := w.fetcher.(*testFetcher)
+	var emptyIDPolls atomic.Int64
+	fetcher.mu.Lock()
+	fetcher.readyFn = func() bool {
+		obj := &corev1.ConfigMap{}
+		err := w.autoRegister.cache.Get(context.Background(), key, obj)
+		return err == nil && obj.Data["id"] != ""
+	}
+	fetcher.fetchFn = func(objKey any) (any, error) {
+		switch objKey {
+		case "old":
+			return nil, ErrExternalResourceNotFound
+		case "":
+			emptyIDPolls.Add(1)
+			return nil, errors.New("validation error: ID is required")
+		}
+		return "desired", nil
+	}
+	fetcher.mu.Unlock()
+
+	q := newTestRequestQueue()
+	defer q.ShutDown()
+	cancel := startTestWatcher(t, w, q)
+	defer cancel()
+
+	obj := newTestObj("reprovisioned").(*corev1.ConfigMap)
+	obj.Data = map[string]string{"id": "old"}
+	fi.handler.OnAdd(obj, false)
+
+	cleared := obj.DeepCopy()
+	cleared.Data["id"] = ""
+	fi.handler.OnUpdate(obj, cleared)
+	waitFor(t, "the resource to be unregistered", func() bool { return !w.IsRegistered(key) })
+
+	provisioned := obj.DeepCopy()
+	provisioned.Data["id"] = "new"
+	fi.handler.OnUpdate(cleared, provisioned)
+	waitFor(t, "the resource to be registered with the new ID", func() bool {
+		w.mu.RLock()
+		defer w.mu.RUnlock()
+		rw, ok := w.watchers[key]
+		if !ok {
+			return false
+		}
+		got, _ := rw.currentResourceKey()
+		return got == "new"
+	})
+	if got := emptyIDPolls.Load(); got != 0 {
+		t.Errorf("polled the empty ID %d times, want 0", got)
+	}
+}
+
+// A retry that already saw the resource as ready must not register it after
+// an update made it not ready.
+func TestAutoRegister_NotReadyUpdateBeatsPendingRetry(t *testing.T) {
+	inExtractor, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	w, fi, q, fetcher := setupTestWatcher(t, func(client.Object) ResourceConfig {
+		once.Do(func() {
+			close(inExtractor)
+			<-release
+		})
+		return ResourceConfig{ResourceKey: "rk"}
+	})
+	defer q.ShutDown()
+	var ready atomic.Bool
+	fetcher.mu.Lock()
+	fetcher.readyFn = ready.Load
+	fetcher.mu.Unlock()
+	cancel := startTestWatcher(t, w, q)
+	defer cancel()
+
+	obj := newTestObj("flapping")
+	key := types.NamespacedName{Namespace: "default", Name: "flapping"}
+	fi.handler.OnAdd(obj, false)
+	ready.Store(true)
+	<-inExtractor // the retry saw "ready" and is about to register
+	ready.Store(false)
+	fi.handler.OnUpdate(obj, obj)
+	close(release)
+
+	time.Sleep(50 * time.Millisecond)
+	if w.IsRegistered(key) {
+		t.Error("expected the resource to stay unregistered while it is not ready")
+	}
+	if !isRetryPending(w, key) {
+		t.Error("expected a retry to be pending")
+	}
+}
+
+// A poll can start a retry after the Delete event. That retry has nothing
+// left to cancel it, so it must stop on its own.
+func TestAutoRegister_RetryStopsWhenResourceIsDeleted(t *testing.T) {
+	w, _, q, fetcher := setupTestWatcher(t, func(client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: "rk"}
+	})
+	defer q.ShutDown()
+	fetcher.mu.Lock()
+	fetcher.ready = false
+	fetcher.mu.Unlock()
+	key := types.NamespacedName{Namespace: "default", Name: "deleted"}
+
+	w.startReadinessRetry(t.Context(), key) // the cache has no such object
+
+	waitForRetryDone(t, w, key)
 }
 
 // The reconciler and the auto-register handler get the same CR update, and

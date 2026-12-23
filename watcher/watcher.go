@@ -180,6 +180,7 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 		rw.resolveKey = func(ctx context.Context) (any, error) {
 			return w.latestResourceKey(ctx, key)
 		}
+		rw.waitUntilReady = func() { w.unregisterUntilReady(rw) }
 	}
 
 	w.watchers[key] = rw

@@ -31,6 +31,10 @@ type resourceWatcher struct {
 	// correct the ID through Register. Nil otherwise.
 	resolveKey func(ctx context.Context) (any, error)
 
+	// waitUntilReady stops this watcher and registers the resource again once
+	// it is ready. Set together with resolveKey.
+	waitUntilReady func()
+
 	fetcher    ResourceStateFetcher
 	comparator StateComparator
 	logger     logr.Logger
@@ -298,6 +302,15 @@ func (rw *resourceWatcher) handleNotFound(ctx context.Context, polledKey any, ke
 		}
 		// DeepEqual because ResourceKey can be a struct that != panics on.
 		if !reflect.DeepEqual(latest, polledKey) {
+			// The new ID can be empty until the resource is provisioned again.
+			// Don't switch to it: only a not-found looks the ID up again, so
+			// any other error for a wrong ID would keep us on it forever.
+			if !rw.fetcher.IsResourceReadyToWatch(ctx, rw.key) {
+				rw.logger.V(1).Info("external resource ID changed and the resource is not ready, waiting until it is")
+				rw.metrics.incPollTotal(ns, name, "success")
+				rw.waitUntilReady()
+				return
+			}
 			rw.logger.V(1).Info("external resource ID changed, switching to it")
 			rw.setResourceKey(latest)
 			rw.metrics.incPollTotal(ns, name, "success")
