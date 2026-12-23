@@ -46,13 +46,13 @@ func TestWithPollTimeout(t *testing.T) {
 	}
 }
 
-// Go can't stop a call that ignores its context. Then polling ends for the
-// resource, or events stop for all resources, so at least the logs must say it.
+// Go can't stop a call that ignores its context. Then polls or readiness checks
+// end for the resource, so at least the logs must say it.
 func TestWithPollTimeout_LogsCallThatIgnoresContext(t *testing.T) {
 	const pollMsg, readyMsg = "the poll still runs", "IsResourceReadyToWatch still runs"
 	key := types.NamespacedName{Namespace: "default", Name: "slow"}
 	poll := func(ctx context.Context, w *ExternalWatcher) { w.watchers[key].poll(ctx) }
-	checkReady := func(ctx context.Context, w *ExternalWatcher) { w.isReady(ctx, key) }
+	checkReady := func(ctx context.Context, w *ExternalWatcher) { w.isReady(ctx, key, func() {}) }
 	atDeadline := func(ctx context.Context) { <-ctx.Done() }
 	sleep := func(d time.Duration) func(context.Context) {
 		return func(context.Context) { time.Sleep(d) }

@@ -68,7 +68,9 @@ const DefaultPollTimeout = time.Minute
 // The limit is the deadline of the context that the fetcher methods get. It
 // can't stop a method that ignores its context, but the watcher logs an error
 // if one still runs at twice the limit. Defaults to
-// DefaultPollTimeout; pass 0 to disable the limit.
+// DefaultPollTimeout; pass 0 to disable the limit. Without it, a few
+// IsResourceReadyToWatch calls that hang can stop auto-register for all
+// resources.
 func WithPollTimeout(d time.Duration) Option {
 	return func(w *ExternalWatcher) {
 		w.pollTimeout = d
@@ -124,12 +126,13 @@ func WithMetrics(controllerName string) Option {
 
 // WithAutoRegister enables automatic resource registration via cache
 // informer events. When a CR of the given type is created or updated,
-// the fetcher's IsResourceReadyToWatch method is called first — if it
-// returns false, a per-resource retry goroutine with exponential backoff
-// re-checks readiness until the resource is ready, deleted, or the
-// watcher shuts down. If ready, the extractor function produces a
-// ResourceConfig and the resource is registered. When the CR is deleted,
-// the resource is unregistered.
+// the fetcher's IsResourceReadyToWatch method is called first, in the
+// background — if it returns false, a per-resource goroutine with
+// exponential backoff re-checks readiness until the resource is ready,
+// deleted, or the watcher shuts down. If ready, the extractor function
+// produces a ResourceConfig from the latest object in the cache, and the
+// resource is registered. When the CR is deleted, the resource is
+// unregistered.
 //
 // The cache is typically obtained via mgr.GetCache(). The obj parameter
 // is a prototype of the CR type to watch (e.g. &myv1.Database{}). Pass
@@ -141,6 +144,7 @@ func WithAutoRegister(c cache.Cache, obj client.Object, fn ConfigExtractorFn, op
 			cache:     c,
 			obj:       obj,
 			extractor: fn,
+			checks:    make(chan struct{}, maxReadinessChecks),
 			retries:   make(map[types.NamespacedName]*readinessRetry),
 		}
 		for _, opt := range opts {

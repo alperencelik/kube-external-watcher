@@ -28,10 +28,20 @@ Lifecycle:
 
 If users want to automatically register/unregister resources with the help of `informer`, they can use the `WithAutoRegister(cache, obj, extractorFn)` option when creating the `ExternalWatcher`. This hooks into the controller-runtime cache informer for the given object type:
 
-- **Add/Update events**: Calls `fetcher.IsResourceReadyToWatch(ctx, key)` first. If false, the resource is skipped (or unregistered if previously registered). If true, calls `extractorFn(obj)` to get a `ResourceConfig` and registers the resource.
+- **Add/Update events**: Starts a readiness check in the background with `fetcher.IsResourceReadyToWatch(ctx, key)`.
+  - **Ready**: Calls `extractorFn(obj)` with the latest object from the cache and registers the resource.
+  - **Not ready**: Unregisters the resource if it was registered. Then checks again with exponential backoff.
 - **Delete events**: Calls `Unregister(key)`. Handles `DeletedFinalStateUnknown` tombstones.
 
-`Unregister` also cancels a pending readiness retry. After it returns, a poll that still runs cannot start a reconcile. The metrics of the resource stay for 15 minutes after its last poll, so that Prometheus can read the last values. If you register the resource again in that time, its counters continue.
+Rules for readiness checks:
+
+- After an event, at most 10 checks run at the same time. The others wait. So a restart does not call the external API for all resources at once.
+- Retries of resources that are not ready do not count for this limit. They never delay the check of a new event.
+- A check loses its place in the limit after `WithPollTimeout`, even if it still runs.
+- If an event comes during a check, the watcher checks that resource again after it.
+- If the ID of the external resource changes during a check, the watcher checks again before it registers the new ID.
+
+`Unregister` also cancels a readiness check that runs or waits. After it returns, a poll that still runs cannot start a reconcile. The metrics of the resource stay for 15 minutes after its last poll, so that Prometheus can read the last values. If you register the resource again in that time, its counters continue.
 
 The informer event handler is set up in `Start()` via `cache.GetInformer()`. This runs after the manager starts the cache, so the informer is synced. If the CRD is not installed yet, `Start()` tries again every 10 seconds. The controller fails if this takes longer than its `CacheSyncTimeout` (default: 2 minutes). Its own `For()` watch works the same way.
 
@@ -41,7 +51,7 @@ One goroutine per registered resource:
 
 1. Initial poll after a short random delay, so that a restart does not call the external API for all resources at once. The delay is at most 3 seconds with the default `WithPollJitter`. A higher factor spreads the calls more. A factor of 0 removes the delay.
 2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted. If `GetDesiredState` returns `nil, nil`, the poll skips the transform and the comparison.
-3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit. The same limit and log apply to `IsResourceReadyToWatch` in auto-register. If that call hangs in an event handler, no resource gets its events.
+3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit. The same limit and log apply to `IsResourceReadyToWatch` in auto-register.
 4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues.
 5. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A fetcher that never returns the sentinel behaves as before.
 
