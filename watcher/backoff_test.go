@@ -226,6 +226,10 @@ func TestBackoff_WhatIsAFailedPoll(t *testing.T) {
 				if got := f.polls[4].Sub(f.polls[3]); got != tt.want {
 					t.Errorf("the next wait is %v, want %v", got, tt.want)
 				}
+				// The poll limit gives failing resources fewer places.
+				if failing := !rw.failingSince.IsZero(); failing != (tt.want != normal) {
+					t.Errorf("counts as failing: %v, want %v", failing, !failing)
+				}
 			})
 		})
 	}

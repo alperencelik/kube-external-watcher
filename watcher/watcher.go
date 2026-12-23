@@ -35,6 +35,7 @@ type ExternalWatcher struct {
 	pollJitter          float64
 	pollTimeout         time.Duration
 	maxPollBackoff      time.Duration
+	pollLimit           *pollLimit
 	logger              logr.Logger
 	metrics             *metricsCollector
 
@@ -219,6 +220,7 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 		w.metrics)
 	rw.pollTimeout = w.pollTimeout
 	rw.maxBackoff = w.maxPollBackoff
+	rw.limit = w.pollLimit
 	rw.rejectedInterval = rejected
 	if w.autoRegister != nil {
 		rw.resolveKey = func(ctx context.Context) (any, error) {

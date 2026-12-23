@@ -232,6 +232,7 @@ You do not need this section to start. If your API fails, the watcher already po
 
 | Problem | Solution |
 |---|---|
+| Too many calls run at the same time | `watcher.WithMaxConcurrentPolls(34)` and `watcher.WithPollTimeout(10*time.Second)`. [Calculate your value](architecture.md#limit-for-polls-at-the-same-time). |
 | Too many calls per second | Use a rate limit in your API client. |
 | The API always rejects some calls ("too many requests") | Use a longer poll interval. |
 | After an outage, the watcher finds drift too late | `watcher.WithMaxPollBackoff(2*time.Minute)` |

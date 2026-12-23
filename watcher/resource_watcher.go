@@ -79,6 +79,9 @@ type resourceWatcher struct {
 	// pollTimeout limits one poll. Zero means no limit.
 	pollTimeout time.Duration
 
+	// limit is shared by all resources. Nil means no limit.
+	limit *pollLimit
+
 	// failingSince is the end of the first failed poll since the last answer of
 	// the external API, or zero. backoff is the time that the last failed poll
 	// adds to pollInterval. Only the goroutine of run uses them.
@@ -220,6 +223,14 @@ func (rw *resourceWatcher) requestPoll() {
 	}
 }
 
+// dropPollRequest forgets a PollNow call that run did not see yet.
+func (rw *resourceWatcher) dropPollRequest() {
+	select {
+	case <-rw.pollRequested:
+	default:
+	}
+}
+
 func (rw *resourceWatcher) run(ctx context.Context) {
 	next := time.Now().Add(rw.initialDelay()) // the next regular poll
 	var lastPoll time.Time
@@ -241,8 +252,13 @@ func (rw *resourceWatcher) run(ctx context.Context) {
 			return
 		// time.After instead of ticker for dynamic intervals
 		case <-time.After(time.Until(wakeUp)):
+			release := rw.limit.acquire(ctx, rw)
+			if lastPoll.IsZero() {
+				rw.dropPollRequest() // it came before the first poll, see below
+			}
 			start := time.Now()
 			rw.poll(ctx)
+			release()
 			lastPoll = time.Now()
 			next = lastPoll.Add(rw.nextDelay())
 			extra.polled(start)
@@ -336,6 +352,9 @@ func (rw *resourceWatcher) endBackoff() {
 }
 
 func (rw *resourceWatcher) poll(ctx context.Context) {
+	if ctx.Err() != nil {
+		return // stopped while the poll waited for a free place
+	}
 	ns, name := rw.key.Namespace, rw.key.Name
 	waiting := false // for a usable answer of the external API
 

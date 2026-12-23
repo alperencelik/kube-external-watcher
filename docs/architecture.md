@@ -50,7 +50,7 @@ The informer event handler is set up in `Start()` via `cache.GetInformer()`. Thi
 One goroutine per registered resource:
 
 1. Initial poll after a short random delay, so that a restart does not call the external API for all resources at once. The delay is at most 3 seconds with the default `WithPollJitter`. A higher factor spreads the calls more. A factor of 0 removes the delay.
-2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted. If `GetDesiredState` returns `nil, nil`, the poll skips the transform and the comparison.
+2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → wait for a free place, if you set [`WithMaxConcurrentPolls`](#limit-for-polls-at-the-same-time) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted. If `GetDesiredState` returns `nil, nil`, the poll skips the transform and the comparison.
 3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit. The same limit and log apply to `IsResourceReadyToWatch` in auto-register.
 4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues. After fetch and transform errors, the next wait can be longer. See [Backoff after failed polls](#backoff-after-failed-polls).
 5. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A different error for a missing resource is a failed poll: the watcher reports nothing and polls less often.
@@ -76,6 +76,7 @@ The `PollInterval` can also change at any time. The new value applies immediatel
 - Calls at the same moment share one or two polls. A call during a poll causes one more poll.
 - The poll restarts the poll interval.
 - It also works during a [backoff](#backoff-after-failed-polls).
+- With `WithMaxConcurrentPolls`, the poll also waits for a free place.
 
 **What happens in a loop:**
 
@@ -147,6 +148,33 @@ count(
   > 0.5
 )
 ```
+
+### Limit for polls at the same time
+
+`WithMaxConcurrentPolls(n)` limits how many polls run at the same time. There is no limit by default. The limit is for all resources of one `ExternalWatcher`.
+
+**How to set it:**
+
+1. Calculate `resources * seconds for one poll / poll interval in seconds`. Example: `1000 * 0.5 / 30 = 17`.
+2. Use twice that value, but at least 2: `WithMaxConcurrentPolls(34)`.
+3. Also set a short timeout, for example `WithPollTimeout(10*time.Second)`. A call that hangs keeps its place until then. The default is 1 minute. The timeout must be longer than your slowest poll and your slowest readiness check.
+
+**Do not use `WithPollTimeout(0)` with a limit.** If `n` calls hang, all polls stop.
+
+**What happens to a poll that waits:**
+
+- The oldest poll is next.
+- The wait does not count for `WithPollTimeout`.
+- The poll reads the CR after the wait, so it does not compare an old state.
+- `Unregister` and a shutdown end the wait.
+
+**What you must know:**
+
+- If `n` is too low, all polls come late. The watcher logs an error if a poll waits longer than its poll interval. It writes this log at most once in 10 minutes.
+- Resources whose last poll failed get at most half of the places. So calls that hang cannot slow down the healthy resources for a long time.
+- A call that ignores its context loses its place after `WithPollTimeout`, but it still runs. Then more than `n` calls can run.
+- Readiness checks do not count. They have their own limit of 10.
+- It does not limit the calls per second. Use a rate limit in your API client for that.
 
 ### Event Bridge
 
