@@ -649,13 +649,13 @@ func TestResourceWatcher_UpdateConfigChangesResourceKey(t *testing.T) {
 	rw := newResourceWatcher(key, "resource-old", time.Hour, 0,
 		fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
 
-	if got := rw.currentResourceKey(); got != "resource-old" {
+	if got, _ := rw.currentResourceKey(); got != "resource-old" {
 		t.Fatalf("initial resource key = %v, want resource-old", got)
 	}
 
 	rw.updateConfig("resource-new", time.Hour)
 
-	if got := rw.currentResourceKey(); got != "resource-new" {
+	if got, _ := rw.currentResourceKey(); got != "resource-new" {
 		t.Errorf("resource key = %v, want resource-new", got)
 	}
 }
@@ -773,7 +773,8 @@ func TestResourceWatcher_NotFoundWithStaleKeySwitchesKey(t *testing.T) {
 	if _, ok := rw.getLastDrift(); ok {
 		t.Error("expected no LastDrift for a stale key")
 	}
-	got := rw.currentResourceKey().(compositeKey)
+	current, _ := rw.currentResourceKey()
+	got := current.(compositeKey)
 	if len(got.IDs) != 1 || got.IDs[0] != "new" {
 		t.Errorf("resource key = %v, want the new key", got)
 	}
@@ -820,5 +821,93 @@ func TestResourceWatcher_NotFoundUnconfirmedDoesNotReport(t *testing.T) {
 	}
 	if _, ok := rw.getLastDrift(); ok {
 		t.Error("expected no LastDrift when the key can't be confirmed")
+	}
+}
+
+// The key changes while a fetch of the old ID is in flight. Whatever that
+// fetch returns, it says nothing about the new resource.
+func TestResourceWatcher_KeyChangeDuringPollDiscardsResult(t *testing.T) {
+	tests := []struct {
+		name  string
+		state any
+		err   error
+	}{
+		{name: "old resource not found", err: ErrExternalResourceNotFound},
+		{name: "old resource drifted", state: "different"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fetcher := &testFetcherWithStatusUpdater{}
+			fetcher.setDesiredState("state")
+			key := types.NamespacedName{Namespace: "default", Name: "recreated"}
+			rw := newResourceWatcher(key, "old", time.Hour, 0,
+				fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
+			fetcher.fetchFn = func(any) (any, error) {
+				rw.updateConfig("new", time.Hour)
+				return tt.state, tt.err
+			}
+			q := newTestRequestQueue()
+			defer q.ShutDown()
+			rw.queue = q
+
+			rw.poll(context.Background())
+
+			if q.Len() != 0 {
+				t.Errorf("expected no reconcile for the old ID, queue len = %d", q.Len())
+			}
+			if info, ok := rw.getLastDrift(); ok {
+				t.Errorf("expected no LastDrift for the old ID, got %q", info.Reason)
+			}
+			if got := fetcher.statusCalls.Load(); got != 0 {
+				t.Errorf("UpdateResourceStatus called %d times with the old resource, want 0", got)
+			}
+		})
+	}
+}
+
+// The key can also change after the fetch, while the poll compares states.
+func TestResourceWatcher_KeyChangeDuringCompareDiscardsDrift(t *testing.T) {
+	fetcher := &testFetcher{}
+	fetcher.setDesiredState("state")
+	fetcher.setResourceState("different")
+	key := types.NamespacedName{Namespace: "default", Name: "recreated"}
+	rw := newResourceWatcher(key, "old", time.Hour, 0,
+		fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
+	fetcher.transformFn = func(raw any) (any, error) {
+		rw.updateConfig("new", time.Hour)
+		return raw, nil
+	}
+	q := newTestRequestQueue()
+	defer q.ShutDown()
+	rw.queue = q
+
+	rw.poll(context.Background())
+
+	if q.Len() != 0 {
+		t.Errorf("expected no reconcile for the old ID, queue len = %d", q.Len())
+	}
+	if _, ok := rw.getLastDrift(); ok {
+		t.Error("expected no LastDrift for the old ID")
+	}
+}
+
+// A reconciler that recreates a removed resource must not see NotFound again
+// for the new ID. Re-registering the same ID must keep the drift, because
+// manual-mode reconcilers call Register before they read LastDrift.
+func TestResourceWatcher_LastDriftClearedOnlyWhenKeyChanges(t *testing.T) {
+	fetcher := &testFetcher{resourceErr: ErrExternalResourceNotFound}
+	key := types.NamespacedName{Namespace: "default", Name: "recreated"}
+	rw := newResourceWatcher(key, compositeKey{IDs: []string{"old"}}, time.Hour, 0,
+		fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
+
+	rw.poll(context.Background())
+
+	rw.updateConfig(compositeKey{IDs: []string{"old"}}, time.Minute)
+	if _, ok := rw.getLastDrift(); !ok {
+		t.Fatal("expected LastDrift to survive an update with the same key")
+	}
+	rw.updateConfig(compositeKey{IDs: []string{"new"}}, time.Minute)
+	if _, ok := rw.getLastDrift(); ok {
+		t.Error("expected LastDrift to clear when the key changes")
 	}
 }
