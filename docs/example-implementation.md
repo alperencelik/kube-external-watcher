@@ -57,17 +57,20 @@ package fetcher
 
 import (
     "context"
+    "fmt"
 
     "k8s.io/apimachinery/pkg/types"
     "sigs.k8s.io/controller-runtime/pkg/client"
 
+    cloud "example.com/cloud-sdk" // your cloud SDK
     myv1 "example.com/database-operator/api/v1"
+    "github.com/alperencelik/kube-external-watcher/watcher"
 )
 
 // DatabaseFetcher implements watcher.ResourceStateFetcher for Database CRs.
 type DatabaseFetcher struct {
     Client      client.Reader
-    CloudClient CloudDatabaseAPI // your cloud SDK client
+    CloudClient cloud.DatabaseAPI
 }
 
 // GetDesiredState fetches the Kubernetes CR and extracts the fields
@@ -106,7 +109,7 @@ func (f *DatabaseFetcher) FetchExternalResource(ctx context.Context, objKey any)
 // the same DatabaseState shape used by GetDesiredState. Called in the
 // poll loop after FetchExternalResource and before HasDrifted.
 func (f *DatabaseFetcher) TransformExternalState(raw any) (any, error) {
-    instance := raw.(*CloudDatabaseInstance)
+    instance := raw.(*cloud.DatabaseInstance)
     return DatabaseState{
         Engine:        instance.Engine,
         InstanceClass: instance.InstanceClass,
@@ -147,7 +150,7 @@ func (f *DatabaseFetcher) UpdateResourceStatus(ctx context.Context, key types.Na
         return err
     }
     patch := client.MergeFrom(db.DeepCopy())
-    db.Status.State = raw.(*CloudDatabaseInstance).State
+    db.Status.State = raw.(*cloud.DatabaseInstance).State
     return f.Client.Status().Patch(ctx, &db, patch)
 }
 ```
@@ -337,7 +340,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 │  (informer) │  Add/Update/Delete      │                   │
 └─────────────┘                         │  IsReadyToWatch?  │
                                         │  ──> yes: Register│
-                                        │  ──> no:  Skip    │
+                                        │  ──> no:  Retry   │
                                         └────────┬──────────┘
                                                  │
                                     one goroutine per resource
@@ -362,7 +365,26 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
                                          └──────────────────┘
 ```
 
-## 5. Transform and compare
+### What to expect
+
+**1. Drift that you do not fix starts a reconcile on each poll.**
+
+- The controller backoff does not slow this down.
+- If an error is permanent, call `Unregister(key)`. This stops the polls.
+
+**2. Your own spec change can look like drift.**
+
+- The poll compares the new spec with the external resource. They are different until your reconciler applies the change.
+- Each poll in that time adds a reconcile. This is safe.
+- Do not use drift as proof that a person changed the external resource.
+
+**3. With `EnableWarmup`, standby replicas also poll.**
+
+- Each replica calls the external API, so the number of calls increases.
+- Each replica also runs `UpdateResourceStatus`, if you have it.
+- `EnableWarmup` is a controller-runtime option. It is off by default.
+
+## 6. Transform and compare
 
 The poll loop has three distinct stages after fetching:
 
@@ -420,9 +442,9 @@ watcher.NewExternalWatcher(dbFetcher,
 )
 ```
 
-## 6. Emitting Kubernetes Events on drift (optional)
+## 7. Emitting Kubernetes Events on drift (optional)
 
-The watcher signals drift by enqueueing a `reconcile.Request` directly onto the controller's workqueue (which triggers `Reconcile`) and exposes structured details via `ExternalWatcher.LastDrift(key)`. This lets the reconciler emit a Kubernetes Event with timestamp and a diff string, without the library having to take a dependency on `record.EventRecorder` itself.
+The watcher signals drift by enqueueing a `reconcile.Request` directly onto the controller's workqueue (which triggers `Reconcile`) and exposes structured details via `ExternalWatcher.LastDrift(key)`. This lets the reconciler emit a Kubernetes Event with a diff string, without the library having to take a dependency on `record.EventRecorder` itself.
 
 To use it, inject the watcher into the reconciler (same shape as the manual-register example) and add an `EventRecorder`:
 
@@ -455,11 +477,11 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
         return ctrl.Result{}, client.IgnoreNotFound(err)
     }
 
-    // If this reconcile was triggered by drift, surface it as a K8s Event.
+    // If the last poll found drift, surface it as a K8s Event. Keep the time
+    // out of the message: Kubernetes merges Events only if the text is equal.
     if d, ok := r.Watcher.LastDrift(req.NamespacedName); ok {
         r.Recorder.Eventf(&db, corev1.EventTypeWarning, "ExternalDrift",
-            "External resource drifted at %s: %s",
-            d.DetectedAt.Format(time.RFC3339), d.Diff)
+            "External resource drifted: %s", d.Diff)
     }
 
     // ... reconcile cloud state back to desired ...
@@ -469,11 +491,12 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 Notes:
 
-- `LastDrift` returns `(DriftInfo{}, false)` when no drift is recorded — including when reconcile fires from a regular CR update — so the Event is only emitted on drift-triggered reconciles.
+- `LastDrift` gives the result of the last poll. It does not tell you what started this reconcile. After you fix drift, it stays set until the next poll. A CR update in that time also sees it.
+- So one drift can cause more than one Event. If the text is the same, Kubernetes keeps one Event and increases its count.
 - `DriftInfo.Diff` is produced by the configured `StateComparator.Diff`. The default `DeepEqualComparator` uses `cmp.Diff` with the same `cmp.Options` it uses for `HasDrifted`, so the diff respects any `IgnoreFields`/`SortSlices` you pass in.
-- The watcher auto-clears the entry on the next poll where states match again, so a follow-up reconcile after a successful fix sees no drift.
+- The watcher clears the entry on the next poll where the states match again.
 
-## 7. Reacting to a removed external resource (optional)
+## 8. Reacting to a removed external resource (optional)
 
 When `FetchExternalResource` returns `watcher.ErrExternalResourceNotFound`, the watcher triggers a reconcile with `DriftInfo.Reason` set to `DriftReasonNotFound`. The watcher only detects the removal, so what happens next is up to your reconciler:
 

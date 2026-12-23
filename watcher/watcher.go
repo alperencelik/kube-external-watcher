@@ -224,15 +224,14 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 }
 
 // LastDrift returns the most recently observed drift for the given
-// resource, if any. It is intended to be called from a reconciler that
-// was triggered by this watcher — the returned DriftInfo carries the
-// timestamp and (when the comparator implements StateDiffer) a
-// human-readable diff. The bool return is false when the resource is
-// not registered or its last poll observed no drift.
+// resource, if any. It is intended to be called from a reconciler. The
+// returned DriftInfo carries the timestamp and the diff text from the
+// StateComparator. The bool return is false when the resource is not
+// registered or its last poll observed no drift.
 //
-// The watcher auto-clears the entry when a subsequent poll finds the
-// states matching again, so steady-state reconciles after a successful
-// fix observe (DriftInfo{}, false). It also clears the entry when the
+// The watcher clears the entry when a later poll finds the states matching
+// again. Until that poll, a reconcile for any other reason also sees the
+// drift, even if it is already fixed. It also clears the entry when the
 // ResourceKey changes, because the drift was about the previous external
 // resource. Goroutine-safe.
 func (w *ExternalWatcher) LastDrift(key types.NamespacedName) (DriftInfo, bool) {
