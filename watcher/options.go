@@ -60,7 +60,8 @@ const DefaultPollTimeout = time.Minute
 // limit also applies to each IsResourceReadyToWatch call by auto-register.
 //
 // The limit is the deadline of the context that the fetcher methods get. It
-// has no effect on a fetcher that ignores its context. Defaults to
+// can't stop a method that ignores its context, but the watcher logs an error
+// if one still runs at twice the limit. Defaults to
 // DefaultPollTimeout; pass 0 to disable the limit.
 func WithPollTimeout(d time.Duration) Option {
 	return func(w *ExternalWatcher) {
@@ -69,11 +70,21 @@ func WithPollTimeout(d time.Duration) Option {
 }
 
 // withTimeout is context.WithTimeout, where a non-positive d means no limit.
-func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+// It also logs an error if the work still runs at twice the limit, because
+// nothing else would show that a fetcher method ignores its context.
+func withTimeout(ctx context.Context, d time.Duration, logger logr.Logger) (context.Context, context.CancelFunc) {
 	if d <= 0 {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, d)
+	ctx, cancel := context.WithTimeout(ctx, d)
+	stuck := time.AfterFunc(2*d, func() {
+		logger.Error(nil, "a fetcher method ignores its context and still runs, this resource is not watched until it returns",
+			"pollTimeout", d.String())
+	})
+	return ctx, func() {
+		stuck.Stop()
+		cancel()
+	}
 }
 
 // WithComparator sets a custom StateComparator. If not set,

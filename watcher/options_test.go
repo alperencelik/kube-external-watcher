@@ -1,10 +1,14 @@
 package watcher
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -34,10 +38,49 @@ func TestWithPollTimeout(t *testing.T) {
 		t.Errorf("default pollTimeout = %v, want %v", got, DefaultPollTimeout)
 	}
 	w := NewExternalWatcher(&testFetcher{}, WithPollTimeout(0))
-	ctx, cancel := withTimeout(t.Context(), w.pollTimeout)
+	ctx, cancel := withTimeout(t.Context(), w.pollTimeout, logr.Discard())
 	defer cancel()
 	if _, limited := ctx.Deadline(); limited {
 		t.Error("expected no deadline when the timeout is disabled")
+	}
+}
+
+// Go can't stop a call that ignores its context. Then polling ends for the
+// resource, so at least the logs must say it.
+func TestWithPollTimeout_LogsCallThatIgnoresContext(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(ctx context.Context)
+		want int
+	}{
+		{"returns at the deadline", func(ctx context.Context) { <-ctx.Done() }, 0},
+		{"ignores the context", func(context.Context) { time.Sleep(10 * time.Minute) }, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var logs []string
+				logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
+				fetcher := &ctxFetcher{onFetch: tt.call}
+				w := NewExternalWatcher(fetcher, WithLogger(logger), WithPollTimeout(time.Minute))
+				key := types.NamespacedName{Namespace: "default", Name: "slow"}
+				w.Register(key, ResourceConfig{ResourceKey: "rk"})
+
+				w.watchers[key].poll(t.Context())
+				time.Sleep(time.Hour)
+				synctest.Wait()
+
+				got := 0
+				for _, l := range logs {
+					if strings.Contains(l, "ignores its context") && strings.Contains(l, "default/slow") {
+						got++
+					}
+				}
+				if got != tt.want {
+					t.Errorf("logged %d times, want %d: %v", got, tt.want, logs)
+				}
+			})
+		})
 	}
 }
 
