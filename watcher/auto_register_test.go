@@ -1058,7 +1058,7 @@ func TestAutoRegister_RetryUsesLatestObject(t *testing.T) {
 	if !ok {
 		t.Fatal("expected resource to be registered after retry")
 	}
-	if got := rw.currentResourceKey(); got != "new" {
+	if got, _ := rw.currentResourceKey(); got != "new" {
 		t.Errorf("expected ResourceKey from latest object %q, got %v", "new", got)
 	}
 }
@@ -1103,9 +1103,13 @@ func TestAutoRegister_NotFoundOnStaleKeyFollowsLatestObject(t *testing.T) {
 	w.mu.RUnlock()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for rw.currentResourceKey() != "new" {
+	for {
+		got, _ := rw.currentResourceKey()
+		if got == "new" {
+			break
+		}
 		if time.Now().After(deadline) {
-			t.Fatalf("resource key = %v, want new", rw.currentResourceKey())
+			t.Fatalf("resource key = %v, want new", got)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1117,6 +1121,37 @@ func TestAutoRegister_NotFoundOnStaleKeyFollowsLatestObject(t *testing.T) {
 	}
 	if _, ok := w.LastDrift(key); ok {
 		t.Error("expected no drift to be recorded for a stale key")
+	}
+}
+
+// The reconciler and the auto-register handler get the same CR update, and
+// the reconciler can run first. It must not see drift about the previous ID.
+func TestAutoRegister_LastDriftIgnoresPreviousID(t *testing.T) {
+	w, fi, q, fetcher := setupTestWatcher(t, func(obj client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: obj.(*corev1.ConfigMap).Data["id"], PollInterval: time.Hour}
+	})
+	fetcher.mu.Lock()
+	fetcher.resourceErr = ErrExternalResourceNotFound
+	fetcher.mu.Unlock()
+	defer q.ShutDown()
+	cancel := startTestWatcher(t, w, q)
+	defer cancel()
+
+	obj := newTestObj("recreated").(*corev1.ConfigMap)
+	obj.Data = map[string]string{"id": "old"}
+	key := types.NamespacedName{Namespace: "default", Name: "recreated"}
+	fi.handler.OnAdd(obj, false)
+	waitForQueueRequest(t, q)
+	if _, ok := w.LastDrift(key); !ok {
+		t.Fatal("expected LastDrift to be set for the removed resource")
+	}
+
+	recreated := obj.DeepCopy()
+	recreated.Data["id"] = "new"
+	fi.setStored(recreated, false) // in the cache, but the handler has not run
+
+	if _, ok := w.LastDrift(key); ok {
+		t.Error("expected no LastDrift once the CR points at a new ID")
 	}
 }
 

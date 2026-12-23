@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -231,13 +232,26 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 //
 // The watcher auto-clears the entry when a subsequent poll finds the
 // states matching again, so steady-state reconciles after a successful
-// fix observe (DriftInfo{}, false). Goroutine-safe.
+// fix observe (DriftInfo{}, false). It also clears the entry when the
+// ResourceKey changes, because the drift was about the previous external
+// resource. Goroutine-safe.
 func (w *ExternalWatcher) LastDrift(key types.NamespacedName) (DriftInfo, bool) {
 	w.mu.RLock()
 	rw, ok := w.watchers[key]
+	ctx := w.ctx
 	w.mu.RUnlock()
 	if !ok {
 		return DriftInfo{}, false
 	}
-	return rw.getLastDrift()
+	watchedKey, _ := rw.currentResourceKey()
+	info, ok := rw.getLastDrift()
+	if ok && rw.resolveKey != nil {
+		// The reconciler can see a new ID in the CR before the auto-register
+		// handler has processed the same update.
+		latest, err := rw.resolveKey(ctx)
+		if err == nil && !reflect.DeepEqual(latest, watchedKey) {
+			return DriftInfo{}, false
+		}
+	}
+	return info, ok
 }

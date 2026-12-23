@@ -457,4 +457,4 @@ Notes:
 
 - The reconcile repeats on every poll until the resource is back, which also retries a failed recreate. Record the removal in a status condition, not a new Event on each reconcile.
 - `UpdateResourceStatus` doesn't run while the resource is missing, so `.status` keeps its last-seen values until your reconciler updates it.
-- `DriftInfo.Reason` tells you the last observation, not the current state, so `LastDrift` clears only after a poll finds the resource and its state matches.
+- `DriftInfo.Reason` tells you the last observation, not the current state, so `LastDrift` clears only after a poll finds the resource and its state matches, or after the `ResourceKey` changes.

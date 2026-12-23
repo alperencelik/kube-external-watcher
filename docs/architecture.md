@@ -43,6 +43,10 @@ One goroutine per registered resource:
 
 For auto-registered resources, the poll first re-reads the CR from the cache and re-runs the extractor. If the `ResourceKey` has changed, for example because an `EventFilter` dropped the update carrying a new ID, the watcher switches to the new key and reports nothing. If that read fails, it skips reporting and tries again on the next poll. This only protects against false removals: if the old ID still exists, the fetch succeeds and the watcher keeps polling it, so filters must still pass `ResourceKey` changes. In manual mode, the reconciler keeps the key current through `Register`.
 
+The `ResourceKey` can change while a poll runs. The watcher then discards the result of that poll. This rule applies to both modes. The next poll uses the new key.
+
+`LastDrift` never reports drift about a previous `ResourceKey`. A key change clears the recorded drift.
+
 ### Event Bridge
 
 `ExternalWatcher` implements `source.Source` directly. When drift is detected, the resource watcher calls `queue.Add(reconcile.Request{NamespacedName: key})` on the workqueue passed in by controller-runtime when the controller started. No intermediate channel, `event.GenericEvent`, or `client.Object` placeholder is involved.

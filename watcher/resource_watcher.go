@@ -21,8 +21,10 @@ type resourceWatcher struct {
 	key types.NamespacedName
 
 	// resourceKey is the external resource ID. It can change while the
-	// watcher runs, so mu guards it.
+	// watcher runs, so mu guards it. keyGen counts the changes, so a poll
+	// can tell that its result is about an ID we no longer watch.
 	resourceKey any
+	keyGen      uint64
 
 	// resolveKey returns the current external resource ID from the CR.
 	// Set only for auto-registered resources, where the reconciler cannot
@@ -44,7 +46,7 @@ type resourceWatcher struct {
 
 	metrics *metricsCollector
 
-	// mu protects resourceKey and pollInterval for dynamic updates.
+	// mu protects resourceKey, keyGen and pollInterval for dynamic updates.
 	mu           sync.Mutex
 	pollInterval time.Duration
 
@@ -53,7 +55,8 @@ type resourceWatcher struct {
 	jitter float64
 
 	// driftMu protects lastDrift. It is separate from mu so that callers
-	// of LastDrift do not contend with poll-interval updates.
+	// of LastDrift do not contend with poll-interval updates. When both are
+	// needed, take mu first.
 	driftMu   sync.RWMutex
 	lastDrift *DriftInfo
 }
@@ -98,22 +101,31 @@ func (rw *resourceWatcher) stop() {
 // updateConfig re-configures a running watcher. The next poll picks up
 // the new values.
 func (rw *resourceWatcher) updateConfig(resourceKey any, pollInterval time.Duration) {
+	rw.setResourceKey(resourceKey)
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
-	rw.resourceKey = resourceKey
 	rw.pollInterval = pollInterval
 }
 
+// setResourceKey points the watcher at resourceKey. A new key drops the
+// recorded drift, because that drift is about the previous resource.
 func (rw *resourceWatcher) setResourceKey(resourceKey any) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
+	// DeepEqual because ResourceKey can be a struct that != panics on.
+	if reflect.DeepEqual(rw.resourceKey, resourceKey) {
+		return
+	}
 	rw.resourceKey = resourceKey
+	rw.keyGen++
+	rw.clearLastDrift()
 }
 
-func (rw *resourceWatcher) currentResourceKey() any {
+// currentResourceKey returns the resource key and its generation.
+func (rw *resourceWatcher) currentResourceKey() (any, uint64) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
-	return rw.resourceKey
+	return rw.resourceKey, rw.keyGen
 }
 
 func (rw *resourceWatcher) currentPollInterval() time.Duration {
@@ -180,13 +192,18 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 		return
 	}
 
-	polledKey := rw.currentResourceKey()
+	polledKey, keyGen := rw.currentResourceKey()
 	fetchStart := time.Now()
 	rawExternal, err := rw.fetcher.FetchExternalResource(ctx, polledKey)
 	rw.metrics.observeFetchDuration(ns, name, time.Since(fetchStart))
+	if _, latestGen := rw.currentResourceKey(); latestGen != keyGen {
+		rw.logger.V(1).Info("external resource ID changed during the poll, discarding the result")
+		rw.metrics.incPollTotal(ns, name, "success")
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrExternalResourceNotFound) {
-			rw.handleNotFound(ctx, polledKey)
+			rw.handleNotFound(ctx, polledKey, keyGen)
 			return
 		}
 		rw.logger.Error(err, "failed to fetch external resource state")
@@ -217,19 +234,13 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	if drifted {
 		rw.logger.V(1).Info("drift detected, triggering reconciliation")
-		rw.metrics.incDriftDetected(ns, name)
 
-		rw.setLastDrift(DriftInfo{
+		rw.reportDrift(keyGen, DriftInfo{
 			Key:        rw.key,
 			DetectedAt: time.Now(),
 			Reason:     DriftReasonStateMismatch,
 			Diff:       rw.comparator.Diff(desired, actual),
 		})
-
-		if rw.queue != nil {
-			rw.queue.Add(reconcile.Request{NamespacedName: rw.key})
-			rw.logger.V(2).Info("reconcile request enqueued")
-		}
 	} else {
 		rw.clearLastDrift()
 	}
@@ -237,10 +248,27 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	rw.metrics.incPollTotal(ns, name, "success")
 }
 
+// reportDrift records the drift and enqueues a reconcile, unless the
+// resource key changed since the poll read it. It holds mu throughout, so a
+// concurrent key change either prevents the report or clears it.
+func (rw *resourceWatcher) reportDrift(keyGen uint64, info DriftInfo) {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if rw.keyGen != keyGen {
+		return
+	}
+	rw.metrics.incDriftDetected(rw.key.Namespace, rw.key.Name)
+	rw.setLastDrift(info)
+	if rw.queue != nil {
+		rw.queue.Add(reconcile.Request{NamespacedName: rw.key})
+		rw.logger.V(2).Info("reconcile request enqueued")
+	}
+}
+
 // handleNotFound reports a removed external resource, unless polledKey is
 // out of date. The CR may point at a new ID that an EventFilter kept from
 // reaching us, and reporting that as a removal would repeat on every poll.
-func (rw *resourceWatcher) handleNotFound(ctx context.Context, polledKey any) {
+func (rw *resourceWatcher) handleNotFound(ctx context.Context, polledKey any, keyGen uint64) {
 	ns, name := rw.key.Namespace, rw.key.Name
 
 	if rw.resolveKey != nil {
@@ -260,18 +288,12 @@ func (rw *resourceWatcher) handleNotFound(ctx context.Context, polledKey any) {
 	}
 
 	rw.logger.V(1).Info("external resource not found, triggering reconciliation")
-	rw.metrics.incDriftDetected(ns, name)
 	rw.metrics.incPollTotal(ns, name, "not_found")
 
-	rw.setLastDrift(DriftInfo{
+	rw.reportDrift(keyGen, DriftInfo{
 		Key:        rw.key,
 		DetectedAt: time.Now(),
 		Reason:     DriftReasonNotFound,
 		Diff:       ErrExternalResourceNotFound.Error(),
 	})
-
-	if rw.queue != nil {
-		rw.queue.Add(reconcile.Request{NamespacedName: rw.key})
-		rw.logger.V(2).Info("reconcile request enqueued")
-	}
 }
