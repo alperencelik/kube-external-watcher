@@ -155,20 +155,27 @@ func (w *ExternalWatcher) Register(key types.NamespacedName, config ResourceConf
 	w.doRegister(key, config)
 }
 
+// minPollInterval rejects intervals with a wrong unit. A CRD field of type
+// time.Duration reads 30 as 30 nanoseconds, and polling that often floods the
+// external API.
+const minPollInterval = time.Millisecond
+
 func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceConfig) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	pollInterval := w.defaultPollInterval
 	// Use config.PollInterval if set and valid. Otherwise, use the default.
-	if config.PollInterval > 0 {
+	if config.PollInterval >= minPollInterval {
 		pollInterval = config.PollInterval
+	} else if config.PollInterval != 0 {
+		w.logger.Error(nil, "poll interval is too short, using the default. Does the value have the right unit?",
+			"resource", key.String(), "pollInterval", config.PollInterval.String(), "default", pollInterval.String())
 	}
-	// A non-positive interval spins the poll loop. WithDefaultPollInterval
-	// rejects those, but a directly constructed watcher can still be zero.
-	if pollInterval <= 0 {
-		w.logger.Info("non-positive poll interval, falling back to the built-in default",
-			"resource", key.String(), "default", DefaultPollInterval)
+	// A directly constructed watcher can have no default at all.
+	if pollInterval < minPollInterval {
+		w.logger.Error(nil, "default poll interval is too short, using the built-in default. Does the value have the right unit?",
+			"resource", key.String(), "pollInterval", pollInterval.String(), "default", DefaultPollInterval.String())
 		pollInterval = DefaultPollInterval
 	}
 

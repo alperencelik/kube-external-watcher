@@ -8,7 +8,7 @@ Currently there is only watcher/ package, which contains all core logic. The mai
 - `ResourceStatusUpdater` — Optional. `UpdateResourceStatus` runs after each successful fetch, with or without drift. Your controller must ignore status-only updates, or each poll starts a reconcile. See [Update the CR status on each poll](example-implementation.md#optional-update-the-cr-status-on-each-poll).
 - `StateComparator` — `HasDrifted(desired, actual any) (bool, error)`. Receives two same-shaped values (transform is applied upstream by the fetcher for type conversion) and determines if drift occurred. Returns a bool and an error (error = unable to compare, do not trigger reconciliation, but log the error). The default comparator returns an error if the two values have different Go types, for example `State` and `*State`.
 - `WatcherManager` — `Register(key, ResourceConfig)`, `Unregister(key)`, `IsRegistered(key) bool`.
-- `ResourceConfig` — Per-resource config. `PollInterval` (zero = global default).
+- `ResourceConfig` — Per-resource config. `PollInterval` (zero = global default). Use `metav1.Duration` for this field in your CRD. With `time.Duration`, `30` means 30 nanoseconds. The watcher logs an error for a value below 1 millisecond and uses the default.
 
 ### ExternalWatcher (watcher/watcher.go)
 
@@ -76,7 +76,7 @@ ew := watcher.NewExternalWatcher(myFetcher,
     watcher.WithAutoRegister(mgr.GetCache(), &myv1.Database{}, func(obj client.Object) watcher.ResourceConfig {
         cr := obj.(*myv1.Database)
         return watcher.ResourceConfig{
-            PollInterval: cr.Spec.PollInterval,
+            PollInterval: cr.Spec.PollInterval.Duration, // metav1.Duration
             ResourceKey:     cr.Status.InstanceID,
         }
     }),
@@ -114,7 +114,7 @@ func (r *MyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
         return ctrl.Result{}, err
     }
     r.watcher.Register(req.NamespacedName, watcher.ResourceConfig{
-        PollInterval: cr.Spec.PollInterval,
+        PollInterval: cr.Spec.PollInterval.Duration, // metav1.Duration
         ResourceKey:     cr.Status.ExternalID,
     })
     // ... reconciliation logic ...

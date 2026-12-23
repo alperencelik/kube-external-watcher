@@ -249,6 +249,33 @@ func TestMetrics_RegisteredResourcesGauge(t *testing.T) {
 	}
 }
 
+// A CRD field of type time.Duration reads 30 as 30 nanoseconds. That must not
+// turn into millions of calls to the external API.
+func TestPollInterval_TooShortUsesDefault(t *testing.T) {
+	tests := []struct {
+		name               string
+		global, own, wants time.Duration
+	}{
+		{"own interval in nanoseconds", time.Minute, 30, time.Minute},
+		{"negative own interval", time.Minute, -time.Second, time.Minute},
+		{"default in nanoseconds", 30, 0, DefaultPollInterval},
+		{"shortest valid interval", time.Minute, time.Millisecond, time.Millisecond},
+		{"not set", time.Minute, 0, time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NewExternalWatcher(&testFetcher{}, WithDefaultPollInterval(tt.global))
+			key := types.NamespacedName{Namespace: "default", Name: "x"}
+			for range 2 { // the first call registers, the second one updates
+				w.Register(key, ResourceConfig{ResourceKey: "rk", PollInterval: tt.own})
+				if got := w.watchers[key].currentPollInterval(); got != tt.wants {
+					t.Errorf("poll interval = %v, want %v", got, tt.wants)
+				}
+			}
+		})
+	}
+}
+
 // Series of removed resources must go away, or they pile up until a restart.
 // But they must stay long enough for Prometheus to read the last values.
 func TestMetrics_SeriesExpireAfterUnregister(t *testing.T) {
