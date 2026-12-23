@@ -907,11 +907,17 @@ func TestResourceWatcher_ContextStaysAliveAfterFetch(t *testing.T) {
 type ctxFetcher struct {
 	testFetcher
 	onFetch func(context.Context)
+	onReady func(context.Context)
 }
 
 func (f *ctxFetcher) FetchExternalResource(ctx context.Context, _ any) (any, error) {
 	f.onFetch(ctx)
 	return nil, nil
+}
+
+func (f *ctxFetcher) IsResourceReadyToWatch(ctx context.Context, _ types.NamespacedName) bool {
+	f.onReady(ctx)
+	return true
 }
 
 type panicComparator struct{}
