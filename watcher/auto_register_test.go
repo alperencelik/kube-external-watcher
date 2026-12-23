@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -429,6 +430,45 @@ func TestAutoRegister_StartStopsWaitingWhenCancelled(t *testing.T) {
 			t.Errorf("Start returned %v, want the context error", err)
 		}
 	})
+}
+
+// If Start takes too long, controller-runtime prints the watcher in its error.
+// That must name the watched type and not show the fields of the fetcher.
+func TestExternalWatcher_StringHidesFetcher(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
+	widget := &unstructured.Unstructured{}
+	widget.SetGroupVersionKind(gvk)
+	widgetMeta := &metav1.PartialObjectMetadata{}
+	widgetMeta.SetGroupVersionKind(gvk)
+	fetcher := &struct {
+		testFetcher
+		token string
+	}{token: "s3cret"}
+
+	tests := []struct {
+		name string
+		obj  client.Object // nil means no auto-register
+		want string
+	}{
+		{"manual", nil, "external watcher"},
+		{"typed", &corev1.ConfigMap{}, "external watcher: *v1.ConfigMap"},
+		{"unstructured", widget, "external watcher: example.com/v1, Kind=Widget"},
+		{"metadata only", widgetMeta, "external watcher: example.com/v1, Kind=Widget"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []Option
+			if tt.obj != nil {
+				opts = append(opts, WithAutoRegister(&fakeCache{}, tt.obj, nil))
+			}
+			w := NewExternalWatcher(fetcher, opts...)
+			for _, verb := range []string{"%s", "%v"} { // controller-runtime uses both
+				if got := fmt.Sprintf(verb, w); got != tt.want {
+					t.Errorf("%s printed %q, want %q", verb, got, tt.want)
+				}
+			}
+		})
+	}
 }
 
 func TestAutoRegister_GetInformerError(t *testing.T) {

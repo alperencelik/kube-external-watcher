@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -77,6 +79,20 @@ func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalW
 		opt(w)
 	}
 	return w
+}
+
+// String names the watcher in the logs and errors of controller-runtime.
+// Without it, they print the whole struct, with the fields of the fetcher.
+func (w *ExternalWatcher) String() string {
+	if w.autoRegister == nil {
+		return "external watcher"
+	}
+	switch obj := w.autoRegister.obj.(type) {
+	case *unstructured.Unstructured, *metav1.PartialObjectMetadata:
+		return fmt.Sprintf("external watcher: %s", obj.GetObjectKind().GroupVersionKind())
+	default:
+		return fmt.Sprintf("external watcher: %T", obj)
+	}
 }
 
 // Start implements source.Source. Called by controller-runtime when the
