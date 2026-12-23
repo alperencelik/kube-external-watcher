@@ -127,7 +127,10 @@ type WatcherManager interface {
 // ResourceConfig holds per-resource configuration for the watcher.
 type ResourceConfig struct {
 	// PollInterval overrides the global default poll interval for this
-	// specific resource. If zero, the global default is used.
+	// specific resource. If zero, the global default is used. A value below
+	// one millisecond is an error: the watcher logs it and uses the default.
+	// Use metav1.Duration in your CRD. A time.Duration field reads 30 as 30
+	// nanoseconds.
 	PollInterval time.Duration
 
 	// ResourceKey is the external resource identifier passed to
