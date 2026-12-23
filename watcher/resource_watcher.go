@@ -68,6 +68,9 @@ type resourceWatcher struct {
 	// intervalChanged wakes up run after pollInterval changed.
 	intervalChanged chan struct{}
 
+	// pollRequested wakes up run after a PollNow call.
+	pollRequested chan struct{}
+
 	// jitter is the poll jitter factor. Each sleep is stretched by a
 	// random amount in [0, jitter*interval).
 	jitter float64
@@ -94,6 +97,7 @@ func newResourceWatcher(
 ) *resourceWatcher {
 	return &resourceWatcher{
 		intervalChanged: make(chan struct{}, 1),
+		pollRequested:   make(chan struct{}, 1),
 		key:             key,
 		resourceKey:     resourceKey,
 		pollInterval:    pollInterval,
@@ -192,22 +196,50 @@ func (rw *resourceWatcher) clearLastDrift() {
 	rw.lastDrift = nil
 }
 
+// requestPoll asks run for one more poll. It never blocks.
+func (rw *resourceWatcher) requestPoll() {
+	select {
+	case rw.pollRequested <- struct{}{}:
+	default: // run did not see the last call yet, and one poll serves both
+	}
+}
+
 func (rw *resourceWatcher) run(ctx context.Context) {
-	delay := rw.initialDelay()
+	next := time.Now().Add(rw.initialDelay()) // the next regular poll
 	var lastPoll time.Time
-	for {
+	var extra pollNowSchedule
+	// A poll for PollNow can already be due when a slow poll ends. Without this
+	// check, select could start it although the watcher was stopped.
+	for ctx.Err() == nil {
+		wakeUp, pollRequested := next, rw.pollRequested
+		if !extra.due.IsZero() {
+			// Later calls stay in the channel until the poll for this one is
+			// done, because that poll can be too early for them.
+			pollRequested = nil
+			if extra.due.Before(next) {
+				wakeUp = extra.due
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		// time.After instead of ticker for dynamic intervals
-		case <-time.After(delay):
+		case <-time.After(time.Until(wakeUp)):
+			start := time.Now()
 			rw.poll(ctx)
 			lastPoll = time.Now()
-			delay = rw.nextDelay()
+			next = lastPoll.Add(rw.nextDelay())
+			extra.polled(start)
 		case <-rw.intervalChanged:
 			// Wait for the rest of the new interval. If the poll is already
 			// due, still spread it: many CRs can change at the same time.
-			delay = max(rw.nextDelay()-time.Since(lastPoll), rw.initialDelay())
+			next = time.Now().Add(max(rw.nextDelay()-time.Since(lastPoll), rw.initialDelay()))
+		case <-pollRequested:
+			// After a restart, each reconcile can call PollNow. That must not
+			// undo the spread of the first polls, and not double them.
+			if !lastPoll.IsZero() {
+				extra.request(rw.jitter > 0)
+			}
 		}
 	}
 }

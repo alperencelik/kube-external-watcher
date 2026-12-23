@@ -165,6 +165,20 @@ What the watcher still does for this CR:
 - It runs `UpdateResourceStatus`, if you have it.
 - It starts a reconcile if the external resource does not exist.
 
+### Optional: poll soon after a change or a webhook
+
+Call `PollNow(key)` in two cases:
+
+1. Your reconciler completed a change.
+2. The external system reports a change, for example with a webhook.
+
+Know these facts:
+
+- **Do not call it in each reconcile.** Each call makes the next calls slower, up to 30 seconds.
+- Does your API show the old state for some seconds after a change? Then the poll reports drift that you already fixed. Call `PollNow` later: `time.AfterFunc(20*time.Second, func() { r.Watcher.PollNow(key) })`.
+- Usually only the leader polls. If a webhook reaches a different replica, the call does nothing. The next regular poll finds the change.
+- The library does not limit the calls to your API. 1000 resources with a call at the same moment give 1000 polls within 1 second. Use a rate limit in your API client.
+
 ### Optional: update the CR status on each poll
 
 Use this when you want live external data in `.status`, for example the power state or an IP address.
@@ -521,7 +535,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 Notes:
 
-- `LastDrift` gives the result of the last poll. It does not tell you what started this reconcile. After you fix drift, it stays set until the next poll. A CR update in that time also sees it.
+- `LastDrift` gives the last drift that a poll found. It does not tell you what started this reconcile. After you fix drift, it stays set until a poll compares the states again. A poll with an error does not do that. A CR update in that time also sees it.
 - So one drift can cause more than one Event. If the text is the same, Kubernetes keeps one Event and increases its count.
 - `DriftInfo.Diff` is produced by the configured `StateComparator.Diff`. The default `DeepEqualComparator` uses `cmp.Diff` with the same `cmp.Options` it uses for `HasDrifted`, so the diff respects any `IgnoreFields`/`SortSlices` you pass in.
 - The watcher clears the entry on the next poll that finds the resource, if the states match again or `GetDesiredState` returns `nil, nil`.
@@ -559,3 +573,5 @@ Notes:
   - A poll finds the resource, and `GetDesiredState` returns `nil, nil`.
   - The `ResourceKey` changes.
   - The resource is unregistered, by you or by auto-register.
+- A poll that ends with an error does not clear it.
+- After you create the resource again, `LastDrift` can still show `NotFound` until the next poll. Check your own status before you create it one more time.
