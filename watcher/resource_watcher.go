@@ -58,6 +58,9 @@ type resourceWatcher struct {
 	// random amount in [0, jitter*interval).
 	jitter float64
 
+	// pollTimeout limits one poll. Zero means no limit.
+	pollTimeout time.Duration
+
 	// driftMu protects lastDrift. It is separate from mu so that callers
 	// of LastDrift do not contend with poll-interval updates. When both are
 	// needed, take mu first.
@@ -210,6 +213,11 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	defer recoverPanic(rw.logger, "recovered from panic during poll cycle", func() {
 		rw.metrics.incPollTotal(ns, name, "panic")
 	})
+
+	// One limit for the whole poll, not one per call: the external resource
+	// can still need its context after the fetch, for example to read a body.
+	ctx, cancel := withTimeout(ctx, rw.pollTimeout)
+	defer cancel()
 
 	desired, err := rw.fetcher.GetDesiredState(ctx, rw.key)
 	if err != nil {

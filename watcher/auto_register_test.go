@@ -694,6 +694,41 @@ func TestAutoRegister_RetryNoDuplicateForSameKey(t *testing.T) {
 	}
 }
 
+// hungReadiness hangs in the readiness check until the context ends.
+type hungReadiness struct{ testFetcher }
+
+func (*hungReadiness) IsResourceReadyToWatch(ctx context.Context, _ types.NamespacedName) bool {
+	<-ctx.Done()
+	return false
+}
+
+// The informer calls the handlers one by one, so a readiness check that hangs
+// would block the events of every other resource.
+func TestAutoRegister_HungReadinessCheckDoesNotBlockEvents(t *testing.T) {
+	w, fi, q, _ := setupTestWatcher(t, func(client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: "rk"}
+	})
+	defer q.ShutDown()
+	w.fetcher = &hungReadiness{}
+	w.pollTimeout = 10 * time.Millisecond
+
+	returned := make(chan struct{})
+	go func() {
+		fi.handler.OnAdd(newTestObj("hung"), false)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the Add handler is still blocked")
+	}
+	key := types.NamespacedName{Namespace: "default", Name: "hung"}
+	if !isRetryPending(w, key) {
+		t.Error("expected a readiness retry after the timeout")
+	}
+	w.cancelReadinessRetry(key)
+}
+
 func TestAutoRegister_RetryCancelledOnDelete(t *testing.T) {
 	w, fi, q, fetcher := setupTestWatcher(t, func(obj client.Object) ResourceConfig {
 		return ResourceConfig{ResourceKey: "resource-" + obj.GetName()}

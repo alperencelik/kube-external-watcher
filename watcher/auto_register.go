@@ -131,7 +131,7 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 			defer recoverPanic(w.logger.WithValues("resource", key.String()), panicMsg, func() {
 				w.startReadinessRetry(ctx, key)
 			})
-			if !w.fetcher.IsResourceReadyToWatch(ctx, key) {
+			if !w.isReady(ctx, key) {
 				w.logger.V(2).Info("auto-register: resource not ready, starting retry", "resource", key.String())
 				w.startReadinessRetry(ctx, key)
 				return
@@ -159,7 +159,7 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 			defer recoverPanic(w.logger.WithValues("resource", key.String()), panicMsg, func() {
 				w.startReadinessRetry(ctx, key)
 			})
-			if !w.fetcher.IsResourceReadyToWatch(ctx, key) {
+			if !w.isReady(ctx, key) {
 				if w.IsRegistered(key) {
 					w.doUnregister(key)
 					w.logger.V(1).Info("auto-unregistered resource (no longer ready)", "resource", key.String())
@@ -279,12 +279,21 @@ func (w *ExternalWatcher) startReadinessRetry(ctx context.Context, key types.Nam
 	}()
 }
 
+// isReady calls IsResourceReadyToWatch with a time limit. It runs in the
+// informer handlers, where a call that hangs blocks the events of all
+// resources.
+func (w *ExternalWatcher) isReady(ctx context.Context, key types.NamespacedName) bool {
+	ctx, cancel := withTimeout(ctx, w.pollTimeout)
+	defer cancel()
+	return w.fetcher.IsResourceReadyToWatch(ctx, key)
+}
+
 // attemptReadinessRetry runs one retry and reports whether retrying can stop.
 // A panic in the readiness check or the extractor is a failed attempt, so the
 // caller keeps retrying.
 func (w *ExternalWatcher) attemptReadinessRetry(ctx context.Context, logger logr.Logger, key types.NamespacedName) bool {
 	defer recoverPanic(logger, "recovered from panic during readiness retry", nil)
-	if !w.fetcher.IsResourceReadyToWatch(ctx, key) {
+	if !w.isReady(ctx, key) {
 		return false
 	}
 	done, err := w.completeReadinessRetry(ctx, key)

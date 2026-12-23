@@ -690,6 +690,70 @@ func TestResourceWatcher_PanicInOptionalCodeStillReconciles(t *testing.T) {
 	}
 }
 
+// blockingFetcher hangs on its first external call until the context ends.
+type blockingFetcher struct {
+	testFetcher
+	calls atomic.Int64
+}
+
+func (f *blockingFetcher) FetchExternalResource(ctx context.Context, _ any) (any, error) {
+	if f.calls.Add(1) == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return "different", nil
+}
+
+// A call that hangs must fail the poll, not end drift detection.
+func TestResourceWatcher_HungFetchTimesOutAndPollingContinues(t *testing.T) {
+	fetcher := &blockingFetcher{}
+	fetcher.setDesiredState("desired")
+	m, reg := newTestMetrics(t)
+	key := types.NamespacedName{Namespace: "default", Name: "hung"}
+	rw := newResourceWatcher(key, "rk", 5*time.Millisecond, 0, fetcher, NewDeepEqualComparator(), logr.Discard(), m)
+	rw.pollTimeout = 20 * time.Millisecond
+	q := newTestRequestQueue()
+	defer q.ShutDown()
+	rw.start(t.Context(), q)
+	defer rw.stop()
+
+	if _, ok := popRequest(q, 2*time.Second); !ok {
+		t.Fatal("expected polling to continue and find the drift after the hung call")
+	}
+	labels := map[string]string{"controller": "test-controller", "namespace": "default", "name": "hung"}
+	if got := getCounterValue(t, reg, "kube_external_watcher_fetch_external_errors_total", labels); got != 1 {
+		t.Errorf("fetch errors = %v, want 1", got)
+	}
+}
+
+// The raw resource can depend on the context, for example a response body.
+func TestResourceWatcher_ContextStaysAliveAfterFetch(t *testing.T) {
+	var fetchCtx context.Context
+	fetcher := &ctxFetcher{onFetch: func(ctx context.Context) { fetchCtx = ctx }}
+	fetcher.transformFn = func(raw any) (any, error) { return raw, fetchCtx.Err() }
+	m, reg := newTestMetrics(t)
+	key := types.NamespacedName{Namespace: "default", Name: "body"}
+	rw := newResourceWatcher(key, "rk", time.Hour, 0, fetcher, NewDeepEqualComparator(), logr.Discard(), m)
+	rw.pollTimeout = time.Minute
+
+	rw.poll(t.Context())
+
+	labels := map[string]string{"controller": "test-controller", "namespace": "default", "name": "body", "result": "success"}
+	if got := getCounterValue(t, reg, "kube_external_watcher_poll_total", labels); got != 1 {
+		t.Errorf("successful polls = %v, want 1", got)
+	}
+}
+
+type ctxFetcher struct {
+	testFetcher
+	onFetch func(context.Context)
+}
+
+func (f *ctxFetcher) FetchExternalResource(ctx context.Context, _ any) (any, error) {
+	f.onFetch(ctx)
+	return nil, nil
+}
+
 type panicComparator struct{}
 
 func (panicComparator) HasDrifted(_, _ any) (bool, error) { panic("comparator blew up") }
