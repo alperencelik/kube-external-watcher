@@ -229,9 +229,9 @@ func (w *ExternalWatcher) doUnregister(key types.NamespacedName) {
 
 // metricsRetention is how long the metric series of a resource stay after its
 // last poll. Prometheus reads metrics only once per scrape interval, so an
-// immediate removal would lose the values since the last scrape. Prometheus
-// itself looks back 5 minutes by default, so scrape intervals are shorter.
-const metricsRetention = 5 * time.Minute
+// immediate removal would lose the values since the last scrape. 15 minutes
+// also covers slow scrape intervals and a short outage of Prometheus.
+const metricsRetention = 15 * time.Minute
 
 // expireMetrics removes the metric series of rw after metricsRetention, unless
 // the resource is registered again before that. The goroutine of rw calls it
