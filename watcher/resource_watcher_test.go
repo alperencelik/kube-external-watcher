@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -274,6 +275,51 @@ func TestResourceWatcher_ContextCancellation(t *testing.T) {
 
 	if q.Len() != 0 {
 		t.Errorf("expected no requests after cancellation, got %d", q.Len())
+	}
+}
+
+// A new interval must not wait for the old one, which can be hours long.
+func TestResourceWatcher_IntervalChangeAppliesImmediately(t *testing.T) {
+	const hour = time.Hour
+	tests := []struct {
+		name          string
+		before, after time.Duration
+		changeAt      time.Duration // after the first poll
+		jitter        float64
+		min, max      time.Duration // from the change to the next poll
+	}{
+		{"shorter and already due", 12 * hour, time.Minute, hour, 0, 0, 0},
+		{"shorter and already due, spread by the jitter", 12 * hour, time.Minute, hour, 0.1, 1, 3 * time.Second},
+		{"shorter and not due yet", 12 * hour, 3 * hour, hour, 0, 2 * hour, 2 * hour},
+		{"longer", hour, 12 * hour, hour / 2, 0, 12*hour - hour/2, 12*hour - hour/2},
+		{"not changed", hour, hour, hour / 2, 0, hour / 2, hour / 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				polls := make(chan time.Time, 10)
+				fetcher := &testFetcher{fetchFn: func(any) (any, error) {
+					polls <- time.Now()
+					return "same", nil
+				}}
+				fetcher.setDesiredState("same")
+				rw := newResourceWatcher(types.NamespacedName{Name: "x"}, "rk", tt.before, tt.jitter,
+					fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
+				rw.start(t.Context(), nil)
+				defer rw.stop()
+				<-polls
+				time.Sleep(tt.changeAt)
+
+				rw.updateConfig("rk", tt.after)
+				changed := time.Now()
+				if got := (<-polls).Sub(changed); got < tt.min || got > tt.max {
+					t.Errorf("next poll came after %v, want %v to %v", got, tt.min, tt.max)
+				}
+				if got := (<-polls).Sub(changed); got < tt.after {
+					t.Errorf("second poll came after %v, want at least the new interval %v", got, tt.after)
+				}
+			})
+		})
 	}
 }
 

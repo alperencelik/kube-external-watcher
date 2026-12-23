@@ -50,6 +50,9 @@ type resourceWatcher struct {
 	mu           sync.Mutex
 	pollInterval time.Duration
 
+	// intervalChanged wakes up run after pollInterval changed.
+	intervalChanged chan struct{}
+
 	// jitter is the poll jitter factor. Each sleep is stretched by a
 	// random amount in [0, jitter*interval).
 	jitter float64
@@ -72,14 +75,15 @@ func newResourceWatcher(
 	metrics *metricsCollector,
 ) *resourceWatcher {
 	return &resourceWatcher{
-		key:          key,
-		resourceKey:  resourceKey,
-		pollInterval: pollInterval,
-		jitter:       jitter,
-		fetcher:      fetcher,
-		comparator:   comparator,
-		logger:       logger,
-		metrics:      metrics,
+		intervalChanged: make(chan struct{}, 1),
+		key:             key,
+		resourceKey:     resourceKey,
+		pollInterval:    pollInterval,
+		jitter:          jitter,
+		fetcher:         fetcher,
+		comparator:      comparator,
+		logger:          logger,
+		metrics:         metrics,
 	}
 }
 
@@ -98,13 +102,20 @@ func (rw *resourceWatcher) stop() {
 	rw.running = false
 }
 
-// updateConfig re-configures a running watcher. The next poll picks up
-// the new values.
+// updateConfig re-configures a running watcher. The next poll uses the new
+// key, and a new interval also changes the wait that is already running.
 func (rw *resourceWatcher) updateConfig(resourceKey any, pollInterval time.Duration) {
 	rw.setResourceKey(resourceKey)
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
+	if rw.pollInterval == pollInterval {
+		return
+	}
 	rw.pollInterval = pollInterval
+	select {
+	case rw.intervalChanged <- struct{}{}:
+	default: // run did not see the last change yet and will read this value
+	}
 }
 
 // setResourceKey points the watcher at resourceKey. A new key drops the
@@ -157,6 +168,7 @@ func (rw *resourceWatcher) clearLastDrift() {
 
 func (rw *resourceWatcher) run(ctx context.Context) {
 	delay := rw.initialDelay()
+	var lastPoll time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -164,14 +176,25 @@ func (rw *resourceWatcher) run(ctx context.Context) {
 		// time.After instead of ticker for dynamic intervals
 		case <-time.After(delay):
 			rw.poll(ctx)
-		}
-		delay = rw.currentPollInterval()
-		if rw.jitter > 0 {
-			// wait.Jitter treats a non-positive factor as 1.0, so only
-			// call it when jitter is actually enabled.
-			delay = wait.Jitter(delay, rw.jitter)
+			lastPoll = time.Now()
+			delay = rw.nextDelay()
+		case <-rw.intervalChanged:
+			// Wait for the rest of the new interval. If the poll is already
+			// due, still spread it: many CRs can change at the same time.
+			delay = max(rw.nextDelay()-time.Since(lastPoll), rw.initialDelay())
 		}
 	}
+}
+
+// nextDelay returns the poll interval, stretched by the jitter.
+func (rw *resourceWatcher) nextDelay() time.Duration {
+	interval := rw.currentPollInterval()
+	if rw.jitter <= 0 {
+		// wait.Jitter treats a non-positive factor as 1.0, so only call it
+		// when jitter is actually enabled.
+		return interval
+	}
+	return wait.Jitter(interval, rw.jitter)
 }
 
 // initialDelay returns a random delay for the first poll. At startup all
