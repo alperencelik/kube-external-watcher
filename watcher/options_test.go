@@ -54,6 +54,17 @@ func TestReadinessRetryConfig_JitterDefaults(t *testing.T) {
 	}
 }
 
+// Failed polls are only visible in the logs, so they must not be dropped by
+// default.
+func TestDefaultLoggerIsNotDiscarded(t *testing.T) {
+	if NewExternalWatcher(&testFetcher{}).logger.GetSink() == nil {
+		t.Error("expected the default logger to have a sink")
+	}
+	if NewExternalWatcher(&testFetcher{}, WithLogger(logr.Discard())).logger.GetSink() != nil {
+		t.Error("expected WithLogger(logr.Discard()) to turn logs off")
+	}
+}
+
 func TestWithDefaultPollInterval(t *testing.T) {
 	tests := []struct {
 		name string
