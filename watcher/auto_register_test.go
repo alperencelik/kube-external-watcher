@@ -1184,3 +1184,94 @@ func TestAutoRegister_NotFoundOnCurrentKeyTriggersReconcile(t *testing.T) {
 		t.Errorf("Reason = %q, want %q", info.Reason, DriftReasonNotFound)
 	}
 }
+
+// panicOnce returns a func that panics on its first call only.
+func panicOnce() func() {
+	var once sync.Once
+	return func() { once.Do(func() { panic("user code blew up") }) }
+}
+
+// client-go crashes the process on a panic in an event handler, so user code
+// must not panic out of ours. The resource must also not stay unwatched.
+func TestAutoRegister_PanicInHandlerIsContainedAndRetried(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "panicky"}
+	events := map[string]func(*fakeInformer){
+		"add":    func(fi *fakeInformer) { fi.handler.OnAdd(newTestObj("panicky"), false) },
+		"update": func(fi *fakeInformer) { fi.handler.OnUpdate(newTestObj("panicky"), newTestObj("panicky")) },
+	}
+	for event, fire := range events {
+		for _, source := range []string{"extractor", "readiness check"} {
+			t.Run(event+"/"+source, func(t *testing.T) {
+				blowUp := panicOnce()
+				w, fi, q, fetcher := setupTestWatcher(t, func(client.Object) ResourceConfig {
+					if source == "extractor" {
+						blowUp()
+					}
+					return ResourceConfig{ResourceKey: "rk"}
+				})
+				defer q.ShutDown()
+				if source == "readiness check" {
+					fetcher.readyFn = func() bool { blowUp(); return true }
+				}
+				cancel := startTestWatcher(t, w, q)
+				defer cancel()
+
+				fire(fi) // must not panic
+
+				waitForRetryDone(t, w, key)
+				if !w.IsRegistered(key) {
+					t.Error("expected the retry to register the resource after the panic")
+				}
+			})
+		}
+	}
+}
+
+// A filter that panics gives no answer, so the event is skipped. Retrying
+// would watch a resource that the filter may want to exclude.
+func TestAutoRegister_PanicInFilterSkipsEvent(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "panicky"}
+	w, fi := setupTestWatcherWithFilter(t, func(client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: "rk"}
+	}, EventFilter{
+		Add:    func(client.Object) bool { panic("filter blew up") },
+		Update: func(_, _ client.Object) bool { panic("filter blew up") },
+		Delete: func(client.Object) bool { panic("filter blew up") },
+	})
+
+	fi.handler.OnAdd(newTestObj("panicky"), false)
+	fi.handler.OnUpdate(newTestObj("panicky"), newTestObj("panicky"))
+	fi.handler.OnDelete(newTestObj("panicky"))
+
+	if w.IsRegistered(key) || isRetryPending(w, key) {
+		t.Error("expected the event to be skipped when the filter panics")
+	}
+}
+
+// One bad readiness check must not end the retries.
+func TestAutoRegister_RetryContinuesAfterPanic(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "panicky"}
+	w, fi, q, fetcher := setupTestWatcher(t, func(client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: "rk"}
+	})
+	defer q.ShutDown()
+	var checks atomic.Int64
+	fetcher.readyFn = func() bool {
+		switch checks.Add(1) {
+		case 1:
+			return false // not ready on Add, so a retry starts
+		case 2:
+			panic("transient")
+		}
+		return true
+	}
+	cancel := startTestWatcher(t, w, q)
+	defer cancel()
+
+	fi.handler.OnAdd(newTestObj("panicky"), false)
+
+	waitForRetryDone(t, w, key)
+	if !w.IsRegistered(key) {
+		t.Error("expected the retry to continue after a panic and register the resource")
+	}
+}

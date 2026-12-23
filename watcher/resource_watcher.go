@@ -176,6 +176,28 @@ func (rw *resourceWatcher) run(ctx context.Context) {
 	}
 }
 
+// updateStatus runs the optional status callback. Like an error, a panic in
+// it is only logged, so that it can't stop drift detection.
+func (rw *resourceWatcher) updateStatus(ctx context.Context, rawExternal any) {
+	updater, ok := rw.fetcher.(ResourceStatusUpdater)
+	if !ok {
+		return
+	}
+	defer recoverPanic(rw.logger, "recovered from panic during status update", nil)
+	if err := updater.UpdateResourceStatus(ctx, rw.key, rawExternal); err != nil {
+		rw.logger.Error(err, "failed to update resource status")
+	}
+}
+
+// describeDrift returns the comparator's diff text. The text is optional, so
+// a panic in Diff must not stop the reconcile for drift we already found.
+func (rw *resourceWatcher) describeDrift(desired, actual any) (diff string) {
+	defer recoverPanic(rw.logger, "recovered from panic in comparator Diff", func() {
+		diff = "diff unavailable: comparator panicked"
+	})
+	return rw.comparator.Diff(desired, actual)
+}
+
 func (rw *resourceWatcher) poll(ctx context.Context) {
 	ns, name := rw.key.Namespace, rw.key.Name
 
@@ -212,11 +234,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 		return
 	}
 
-	if updater, ok := rw.fetcher.(ResourceStatusUpdater); ok {
-		if err := updater.UpdateResourceStatus(ctx, rw.key, rawExternal); err != nil {
-			rw.logger.Error(err, "failed to update resource status")
-		}
-	}
+	rw.updateStatus(ctx, rawExternal)
 
 	actual, err := rw.fetcher.TransformExternalState(rawExternal)
 	if err != nil {
@@ -239,7 +257,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 			Key:        rw.key,
 			DetectedAt: time.Now(),
 			Reason:     DriftReasonStateMismatch,
-			Diff:       rw.comparator.Diff(desired, actual),
+			Diff:       rw.describeDrift(desired, actual),
 		})
 	} else {
 		rw.clearLastDrift()

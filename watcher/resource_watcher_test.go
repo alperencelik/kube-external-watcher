@@ -637,6 +637,59 @@ func TestResourceWatcher_PanicInComparatorIsContained(t *testing.T) {
 
 // panicComparator exercises the guard in the poll loop itself;
 // DeepEqualComparator recovers on its own.
+// diffPanicComparator finds drift, then panics while it describes it.
+type diffPanicComparator struct{}
+
+func (diffPanicComparator) HasDrifted(_, _ any) (bool, error) { return true, nil }
+func (diffPanicComparator) Diff(_, _ any) string              { panic("diff blew up") }
+
+// statusPanicFetcher panics in the optional status callback.
+type statusPanicFetcher struct{ testFetcher }
+
+func (*statusPanicFetcher) UpdateResourceStatus(context.Context, types.NamespacedName, any) error {
+	panic("status update blew up")
+}
+
+// Diff text and status updates are optional extras. A panic in either must not
+// lose the reconcile for real drift.
+func TestResourceWatcher_PanicInOptionalCodeStillReconciles(t *testing.T) {
+	plain := &testFetcher{desiredState: "desired", resourceState: "different"}
+	panicking := &statusPanicFetcher{}
+	panicking.setDesiredState("desired")
+	panicking.setResourceState("different")
+
+	tests := []struct {
+		name       string
+		fetcher    ResourceStateFetcher
+		comparator StateComparator
+	}{
+		{"Diff", plain, diffPanicComparator{}},
+		{"UpdateResourceStatus", panicking, NewDeepEqualComparator()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key := types.NamespacedName{Namespace: "default", Name: "panicky"}
+			rw := newResourceWatcher(key, "rk", time.Hour, 0, tt.fetcher, tt.comparator, logr.Discard(), nil)
+			q := newTestRequestQueue()
+			defer q.ShutDown()
+			rw.queue = q
+
+			rw.poll(context.Background())
+
+			if _, ok := popRequest(q, time.Second); !ok {
+				t.Fatal("expected a reconcile request despite the panic")
+			}
+			info, ok := rw.getLastDrift()
+			if !ok {
+				t.Fatal("expected LastDrift to be set")
+			}
+			if info.Diff == "" {
+				t.Error("expected a non-empty Diff")
+			}
+		})
+	}
+}
+
 type panicComparator struct{}
 
 func (panicComparator) HasDrifted(_, _ any) (bool, error) { panic("comparator blew up") }

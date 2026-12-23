@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -110,8 +111,15 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 
 	filter := w.autoRegister.filter
 
+	// User code runs in these handlers, and client-go lets a panic in them
+	// crash the process. Each handler contains it for its own event. After
+	// the filter has passed, Add and Update also start a readiness retry, so
+	// that the resource doesn't stay unwatched until its next event.
+	const panicMsg = "recovered from panic in auto-register event handler"
+
 	_, err = informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
+			defer recoverPanic(w.logger, panicMsg, nil)
 			cObj, ok := obj.(client.Object)
 			if !ok {
 				return
@@ -120,6 +128,9 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 				return
 			}
 			key := types.NamespacedName{Name: cObj.GetName(), Namespace: cObj.GetNamespace()}
+			defer recoverPanic(w.logger.WithValues("resource", key.String()), panicMsg, func() {
+				w.startReadinessRetry(ctx, key)
+			})
 			if !w.fetcher.IsResourceReadyToWatch(ctx, key) {
 				w.logger.V(2).Info("auto-register: resource not ready, starting retry", "resource", key.String())
 				w.startReadinessRetry(ctx, key)
@@ -131,6 +142,7 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 			w.logger.V(1).Info("auto-registered resource", "resource", key.String())
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
+			defer recoverPanic(w.logger, panicMsg, nil)
 			cOld, okOld := oldObj.(client.Object)
 			cNew, okNew := newObj.(client.Object)
 			if !okOld || !okNew {
@@ -140,6 +152,9 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 				return
 			}
 			key := types.NamespacedName{Name: cNew.GetName(), Namespace: cNew.GetNamespace()}
+			defer recoverPanic(w.logger.WithValues("resource", key.String()), panicMsg, func() {
+				w.startReadinessRetry(ctx, key)
+			})
 			if !w.fetcher.IsResourceReadyToWatch(ctx, key) {
 				if w.IsRegistered(key) {
 					w.doUnregister(key)
@@ -158,6 +173,7 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 			w.logger.V(2).Info("auto-register updated resource config", "resource", key.String())
 		},
 		DeleteFunc: func(obj interface{}) {
+			defer recoverPanic(w.logger, panicMsg, nil)
 			if d, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
 				obj = d.Obj
 			}
@@ -211,8 +227,6 @@ func (w *ExternalWatcher) startReadinessRetry(ctx context.Context, key types.Nam
 			}
 			ar.mu.Unlock()
 		}()
-		// Contain panics from the readiness check and extractor.
-		defer recoverPanic(retryLogger, "recovered from panic during readiness retry", nil)
 
 		interval := cfg.InitialInterval
 		attempts := 0
@@ -235,14 +249,10 @@ func (w *ExternalWatcher) startReadinessRetry(ctx context.Context, key types.Nam
 			}
 
 			attempts++
-			if w.fetcher.IsResourceReadyToWatch(retryCtx, key) {
-				done, err := w.completeReadinessRetry(retryCtx, key)
-				if done {
-					w.logger.V(1).Info("auto-register: readiness retry finished",
-						"resource", key.String(), "attempts", attempts)
-					return
-				}
-				retryLogger.Error(err, "auto-register: failed to read object from cache")
+			if w.attemptReadinessRetry(retryCtx, retryLogger, key) {
+				w.logger.V(1).Info("auto-register: readiness retry finished",
+					"resource", key.String(), "attempts", attempts)
+				return
 			}
 
 			w.logger.V(2).Info("auto-register: resource still not ready",
@@ -261,6 +271,21 @@ func (w *ExternalWatcher) startReadinessRetry(ctx context.Context, key types.Nam
 			}
 		}
 	}()
+}
+
+// attemptReadinessRetry runs one retry and reports whether retrying can stop.
+// A panic in the readiness check or the extractor is a failed attempt, so the
+// caller keeps retrying.
+func (w *ExternalWatcher) attemptReadinessRetry(ctx context.Context, logger logr.Logger, key types.NamespacedName) bool {
+	defer recoverPanic(logger, "recovered from panic during readiness retry", nil)
+	if !w.fetcher.IsResourceReadyToWatch(ctx, key) {
+		return false
+	}
+	done, err := w.completeReadinessRetry(ctx, key)
+	if !done {
+		logger.Error(err, "auto-register: failed to read object from cache")
+	}
+	return done
 }
 
 // completeReadinessRetry registers key from the latest cached object. The
