@@ -34,6 +34,8 @@ type ExternalWatcher struct {
 	defaultPollInterval time.Duration
 	pollJitter          float64
 	pollTimeout         time.Duration
+	maxPollBackoff      time.Duration
+	pollLimit           *pollLimit
 	logger              logr.Logger
 	metrics             *metricsCollector
 
@@ -68,6 +70,7 @@ func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalW
 	w := &ExternalWatcher{
 		fetcher:             fetcher,
 		pollTimeout:         DefaultPollTimeout,
+		maxPollBackoff:      defaultMaxPollBackoff,
 		comparator:          NewDeepEqualComparator(),
 		defaultPollInterval: DefaultPollInterval,
 		pollJitter:          DefaultPollJitter,
@@ -216,6 +219,8 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 		w.fetcher, w.comparator, w.logger.WithValues("resource", key.String()),
 		w.metrics)
 	rw.pollTimeout = w.pollTimeout
+	rw.maxBackoff = w.maxPollBackoff
+	rw.limit = w.pollLimit
 	rw.rejectedInterval = rejected
 	if w.autoRegister != nil {
 		rw.resolveKey = func(ctx context.Context) (any, error) {
@@ -312,6 +317,10 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 // seconds. After 30 seconds without such a poll, the next call is fast again.
 // So a reconciler that calls PollNow for drift that it can't fix does not flood
 // the external API.
+//
+// It also polls while the resource waits longer because its polls failed. So call
+// it when you fixed the cause, for example a wrong password. If the poll fails
+// again, the backoff continues. See WithMaxPollBackoff.
 //
 // It does nothing if the resource is not registered. This is also the case
 // while auto-register waits for IsResourceReadyToWatch, and on a replica that

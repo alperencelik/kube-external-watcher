@@ -69,7 +69,8 @@ type ResourceStateFetcher interface {
 	// Return ErrExternalResourceNotFound when the resource does not
 	// exist, so the watcher can trigger reconciliation. Return ErrInProgress
 	// if it exists but has no state to return yet. Any other error is logged
-	// and retried on the next poll.
+	// and retried on the next poll. While such errors continue, the resource is
+	// polled less often. See WithMaxPollBackoff.
 	//
 	// Pass ctx to the external call. It ends after WithPollTimeout, so that
 	// a call that hangs can't stop drift detection for this resource.

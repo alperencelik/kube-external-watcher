@@ -77,6 +77,58 @@ func WithPollTimeout(d time.Duration) Option {
 	}
 }
 
+// defaultMaxPollBackoff is the same as the default MaxInterval of
+// ReadinessRetryConfig.
+const defaultMaxPollBackoff = 10 * time.Minute
+
+// WithMaxPollBackoff sets the longest wait between two polls of a resource while
+// its polls fail. Defaults to 10 minutes; pass 0 to turn the backoff off. A
+// resource with a longer poll interval keeps its interval.
+//
+// A poll fails if FetchExternalResource or TransformExternalState returns an
+// error or panics. ErrExternalResourceNotFound and ErrInProgress are answers and
+// not failures.
+//
+// After the first failed poll, the wait is still the poll interval. After that,
+// the longest wait is the poll interval plus the time since the first failed
+// poll, but not more than d. It about doubles with each failed poll. The real wait is
+// random: at least half of the longest wait, and never less than the poll
+// interval. With WithPollJitter(0), it is always the longest wait.
+//
+// The first answer of the external API ends the backoff. A new PollInterval or
+// ResourceKey does the same. After an outage, the watcher finds drift at the
+// next poll, so up to d later. Call PollNow if you know that the external API
+// works again.
+func WithMaxPollBackoff(d time.Duration) Option {
+	return func(w *ExternalWatcher) {
+		w.maxPollBackoff = d
+	}
+}
+
+// WithMaxConcurrentPolls limits how many polls run at the same time, for all
+// resources of this watcher together. The other polls wait, and the oldest one
+// is next. There is no limit by default, and also not if n is 0 or less.
+//
+// Use twice the value of resources * duration of a poll / poll interval. For 1000
+// resources, 0.5 seconds and 30 seconds, that is 34. If n is too low, all polls
+// come late, and so does drift detection. The watcher logs an error if a poll
+// waits longer than its poll interval.
+//
+// A poll that hangs keeps its place until WithPollTimeout, also if it ignores
+// its context. So set a short timeout too. Don't use WithPollTimeout(0) here:
+// n polls that hang then stop drift detection for all resources.
+//
+// Resources whose last poll failed get at most half of the places. If n is 1,
+// they can use the only place. The wait for a place does not count for
+// WithPollTimeout. The readiness checks of auto-register are not polls and have
+// their own limit of 10.
+func WithMaxConcurrentPolls(n int) Option {
+	return func(w *ExternalWatcher) {
+		// Not outside of this func: several watchers can get the same Option.
+		w.pollLimit = newPollLimit(n)
+	}
+}
+
 // withTimeout is context.WithTimeout, where a non-positive d means no limit.
 // It also logs stuckMsg as an error if the work still runs at twice the limit,
 // because nothing else would show that a fetcher method ignores its context.

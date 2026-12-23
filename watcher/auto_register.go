@@ -322,13 +322,7 @@ func (w *ExternalWatcher) finishReadinessRetry(key types.NamespacedName, self *r
 // or until ctx ends. Call the returned func when the check ends. More calls
 // of it do nothing.
 func (w *ExternalWatcher) acquireReadinessCheck(ctx context.Context) (release func()) {
-	checks := w.autoRegister.checks
-	select {
-	case checks <- struct{}{}:
-		return sync.OnceFunc(func() { <-checks })
-	case <-ctx.Done():
-		return func() {}
-	}
+	return acquirePlace(ctx, w.autoRegister.checks)
 }
 
 // isReady calls IsResourceReadyToWatch with a time limit. It calls release at

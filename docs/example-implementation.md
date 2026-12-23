@@ -224,7 +224,23 @@ Know these facts:
 - Does your API show the old state for some seconds after a change? Then the poll reports drift that you already fixed. Call `PollNow` later: `time.AfterFunc(20*time.Second, func() { r.Watcher.PollNow(key) })`.
 - Your own changes can also cause webhooks. Return `ErrInProgress` until a change is complete.
 - Usually only the leader polls. If a webhook reaches a different replica, the call does nothing. The next regular poll finds the change.
-- The library does not limit the calls to your API. 1000 resources with a call at the same moment give 1000 polls within 1 second. Use a rate limit in your API client.
+- 1000 resources with a call at the same moment give 1000 polls within 1 second. Is that too much for your API? See the next section.
+
+### Optional: protect your API
+
+You do not need this section to start. If your API fails, the watcher already polls less often.
+
+| Problem | Solution |
+|---|---|
+| Too many calls run at the same time | `watcher.WithMaxConcurrentPolls(34)` and `watcher.WithPollTimeout(10*time.Second)`. [Calculate your value](architecture.md#limit-for-polls-at-the-same-time). |
+| Too many calls per second | Use a rate limit in your API client. |
+| The API always rejects some calls ("too many requests") | Use a longer poll interval. |
+| After an outage, the watcher finds drift too late | `watcher.WithMaxPollBackoff(2*time.Minute)` |
+
+Know these facts:
+
+- **Did you fix the cause of the errors, for example a wrong password? Call `PollNow`.** The watcher does not see that change. Without the call, the next poll can come 10 minutes later.
+- **Return `ErrExternalResourceNotFound` for a missing resource.** With a different error, the watcher polls less often and never reports the missing resource.
 
 ### Optional: update the CR status on each poll
 
