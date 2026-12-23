@@ -37,6 +37,10 @@ type ExternalWatcher struct {
 	mu       sync.RWMutex
 	watchers map[types.NamespacedName]*resourceWatcher
 
+	// expiring holds removed watchers whose metric series still exist.
+	// Guarded by mu.
+	expiring map[types.NamespacedName]*resourceWatcher
+
 	// autoRegister holds optional auto-registration config. When set,
 	// Start hooks into the cache informer to auto-register/unregister.
 	autoRegister *autoRegisterConfig
@@ -66,6 +70,7 @@ func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalW
 		pollJitter:          DefaultPollJitter,
 		logger:              logr.Discard(),
 		watchers:            make(map[types.NamespacedName]*resourceWatcher),
+		expiring:            make(map[types.NamespacedName]*resourceWatcher),
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -188,6 +193,8 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 
 	w.watchers[key] = rw
 	w.metrics.incRegisteredResources()
+	delete(w.expiring, key)
+	rw.onExit = func() { w.expireMetrics(rw) }
 
 	if w.started {
 		rw.start(w.ctx, w.queue)
@@ -202,8 +209,13 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 // When WithAutoRegister is enabled, the resource is unregistered immediately
 // but may be re-registered automatically on the next informer event if the
 // resource still exists and is ready. This allows controllers to temporarily
-// stop watching during operations like deletion or terminal errors.
+// stop watching during operations like deletion or terminal errors. A status
+// write by the controller is also an informer event. Use an EventFilter to
+// ignore status-only updates, or that write registers the resource again.
 func (w *ExternalWatcher) Unregister(key types.NamespacedName) {
+	if w.autoRegister != nil {
+		w.cancelReadinessRetry(key)
+	}
 	w.doUnregister(key)
 }
 
@@ -217,6 +229,33 @@ func (w *ExternalWatcher) doUnregister(key types.NamespacedName) {
 		w.metrics.decRegisteredResources()
 		w.logger.V(1).Info("unregistered resource watcher", "resource", key.String())
 	}
+}
+
+// metricsRetention is how long the metric series of a resource stay after its
+// last poll. Prometheus reads metrics only once per scrape interval, so an
+// immediate removal would lose the values since the last scrape. 15 minutes
+// also covers slow scrape intervals and a short outage of Prometheus.
+const metricsRetention = 15 * time.Minute
+
+// expireMetrics removes the metric series of rw after metricsRetention, unless
+// the resource is registered again before that. The goroutine of rw calls it
+// last, so that a poll in flight can't create the series again.
+func (w *ExternalWatcher) expireMetrics(rw *resourceWatcher) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.watchers[rw.key]; ok || w.metrics == nil {
+		return
+	}
+	w.expiring[rw.key] = rw
+	time.AfterFunc(metricsRetention, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		// Another watcher here means that a later removal has its own timer.
+		if w.expiring[rw.key] == rw {
+			delete(w.expiring, rw.key)
+			w.metrics.deleteResource(rw.key.Namespace, rw.key.Name)
+		}
+	})
 }
 
 // IsRegistered returns whether a resource is currently being watched.

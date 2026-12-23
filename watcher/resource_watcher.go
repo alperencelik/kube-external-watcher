@@ -26,6 +26,10 @@ type resourceWatcher struct {
 	resourceKey any
 	keyGen      uint64
 
+	// stopped is set by stop, and mu guards it. The context is not enough: a
+	// poll in flight must not report anything after stop returns.
+	stopped bool
+
 	// resolveKey returns the current external resource ID from the CR.
 	// Set only for auto-registered resources, where the reconciler cannot
 	// correct the ID through Register. Nil otherwise.
@@ -47,6 +51,9 @@ type resourceWatcher struct {
 
 	// running indicates whether the goroutine is active.
 	running bool
+
+	// onExit, if set, runs when the goroutine ends.
+	onExit func()
 
 	metrics *metricsCollector
 
@@ -95,10 +102,18 @@ func (rw *resourceWatcher) start(parentCtx context.Context, queue workqueue.Type
 	rw.cancel = cancel
 	rw.queue = queue
 	rw.running = true
-	go rw.run(ctx)
+	go func() {
+		rw.run(ctx)
+		if rw.onExit != nil {
+			rw.onExit()
+		}
+	}()
 }
 
 func (rw *resourceWatcher) stop() {
+	rw.mu.Lock()
+	rw.stopped = true
+	rw.mu.Unlock()
 	if rw.cancel != nil {
 		rw.cancel()
 	}
@@ -230,8 +245,8 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	fetchStart := time.Now()
 	rawExternal, err := rw.fetcher.FetchExternalResource(ctx, polledKey)
 	rw.metrics.observeFetchDuration(ns, name, time.Since(fetchStart))
-	if _, latestGen := rw.currentResourceKey(); latestGen != keyGen {
-		rw.logger.V(1).Info("external resource ID changed during the poll, discarding the result")
+	if !rw.isCurrent(keyGen) {
+		rw.logger.V(1).Info("resource was unregistered or got a new external ID during the poll, discarding the result")
 		rw.metrics.incPollTotal(ns, name, "success")
 		return
 	}
@@ -278,13 +293,22 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	rw.metrics.incPollTotal(ns, name, "success")
 }
 
-// reportDrift records the drift and enqueues a reconcile, unless the
-// resource key changed since the poll read it. It holds mu throughout, so a
-// concurrent key change either prevents the report or clears it.
+// isCurrent reports whether a poll that read the key at keyGen can still use
+// its result.
+func (rw *resourceWatcher) isCurrent(keyGen uint64) bool {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	return !rw.stopped && rw.keyGen == keyGen
+}
+
+// reportDrift records the drift and enqueues a reconcile, unless the watcher
+// stopped or the resource key changed since the poll read it. It holds mu
+// throughout, so a concurrent key change either prevents the report or
+// clears it, and nothing is enqueued after stop returns.
 func (rw *resourceWatcher) reportDrift(keyGen uint64, info DriftInfo) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
-	if rw.keyGen != keyGen {
+	if rw.stopped || rw.keyGen != keyGen {
 		return
 	}
 	rw.metrics.incDriftDetected(rw.key.Namespace, rw.key.Name)

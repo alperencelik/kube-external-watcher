@@ -959,6 +959,31 @@ func TestAutoRegister_ManualUnregisterAllowedWhenAutoRegisterEnabled(t *testing.
 	}
 }
 
+// Unregister must also stop a readiness retry, which would register the
+// resource again without any new informer event.
+func TestAutoRegister_ManualUnregisterCancelsPendingRetry(t *testing.T) {
+	w, fi, q, fetcher := setupTestWatcher(t, func(client.Object) ResourceConfig {
+		return ResourceConfig{ResourceKey: "rk"}
+	})
+	defer q.ShutDown()
+	var ready atomic.Bool
+	fetcher.mu.Lock()
+	fetcher.readyFn = ready.Load
+	fetcher.mu.Unlock()
+	cancel := startTestWatcher(t, w, q)
+	defer cancel()
+	key := types.NamespacedName{Namespace: "default", Name: "paused"}
+	fi.handler.OnAdd(newTestObj("paused"), false)
+
+	w.Unregister(key)
+	ready.Store(true)
+
+	time.Sleep(60 * time.Millisecond)
+	if w.IsRegistered(key) {
+		t.Error("expected the resource to stay unregistered until its next event")
+	}
+}
+
 // Unregistering on a not-ready Update is not enough: readiness can come
 // back with no new event, so a retry has to keep watching for it.
 func TestAutoRegister_RetryScheduledWhenUpdateMakesUnready(t *testing.T) {

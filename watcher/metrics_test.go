@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -245,5 +246,132 @@ func TestMetrics_RegisteredResourcesGauge(t *testing.T) {
 	m.resetRegisteredResources()
 	if v := getGaugeValue(t, reg, "kube_external_watcher_registered_resources", labels); v != 0 {
 		t.Errorf("expected registered_resources=0, got %v", v)
+	}
+}
+
+// Series of removed resources must go away, or they pile up until a restart.
+// But they must stay long enough for Prometheus to read the last values.
+func TestMetrics_SeriesExpireAfterUnregister(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, series := startMetricsTest(t, func(any) (any, error) { return "different", nil })
+		gone := types.NamespacedName{Namespace: "default", Name: "gone"}
+		kept := types.NamespacedName{Namespace: "default", Name: "kept"}
+		w.Register(gone, ResourceConfig{ResourceKey: "rk"})
+		w.Register(kept, ResourceConfig{ResourceKey: "rk"})
+		synctest.Wait()
+
+		w.Unregister(gone)
+		time.Sleep(metricsRetention - time.Second)
+		if series("gone") == 0 {
+			t.Error("the series are gone before Prometheus had time to read them")
+		}
+		time.Sleep(2 * time.Second)
+		if got := series("gone"); got != 0 {
+			t.Errorf("%d series left for the unregistered resource, want 0", got)
+		}
+		if series("kept") == 0 {
+			t.Error("expected the series of the other resource to stay")
+		}
+	})
+}
+
+// A resource that comes back keeps its counters, and a second removal gets the
+// full time again.
+func TestMetrics_RegisterAgainKeepsSeries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, series := startMetricsTest(t, func(any) (any, error) {
+			time.Sleep(time.Second)
+			return "different", nil
+		})
+		key := types.NamespacedName{Namespace: "default", Name: "back"}
+		w.Register(key, ResourceConfig{ResourceKey: "rk"})
+		synctest.Wait()
+
+		w.Unregister(key) // its poll still runs and ends after the next line
+		w.Register(key, ResourceConfig{ResourceKey: "rk"})
+		time.Sleep(metricsRetention + time.Minute)
+		if series("back") == 0 {
+			t.Fatal("the old poll deleted the series of a registered resource")
+		}
+
+		w.Unregister(key)
+		time.Sleep(metricsRetention / 2)
+		w.Register(key, ResourceConfig{ResourceKey: "rk"})
+		time.Sleep(metricsRetention)
+		if series("back") == 0 {
+			t.Fatal("the removal deleted the series of a resource that came back")
+		}
+
+		w.Unregister(key)
+		time.Sleep(metricsRetention / 2)
+		w.Register(key, ResourceConfig{ResourceKey: "rk"})
+		time.Sleep(metricsRetention / 4)
+		w.Unregister(key)
+
+		time.Sleep(metricsRetention / 2) // the first removal is due by now
+		if series("back") == 0 {
+			t.Error("the first removal deleted the series too early")
+		}
+		time.Sleep(metricsRetention)
+		if got := series("back"); got != 0 {
+			t.Errorf("%d series left after the second removal, want 0", got)
+		}
+	})
+}
+
+// A fetcher can ignore its context and return long after Unregister. That poll
+// must not bring the series back for good.
+func TestMetrics_SlowPollDoesNotRecreateSeries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, series := startMetricsTest(t, func(any) (any, error) {
+			time.Sleep(2 * metricsRetention)
+			return "different", nil
+		})
+		key := types.NamespacedName{Namespace: "default", Name: "slow"}
+		w.Register(key, ResourceConfig{ResourceKey: "rk"})
+		synctest.Wait()
+
+		w.Unregister(key)
+		time.Sleep(2*metricsRetention + time.Second)
+		if series("slow") == 0 {
+			t.Fatal("expected the slow poll to have written metrics")
+		}
+		time.Sleep(metricsRetention)
+		if got := series("slow"); got != 0 {
+			t.Errorf("%d series left after the slow poll, want 0", got)
+		}
+	})
+}
+
+// startMetricsTest starts a watcher with metrics and a long poll interval. The
+// returned func counts the series of one resource. Call it in a synctest
+// bubble: it stops the watcher before the bubble ends.
+func startMetricsTest(t *testing.T, fetch func(any) (any, error)) (*ExternalWatcher, func(name string) int) {
+	t.Helper()
+	fetcher := &testFetcher{fetchFn: fetch}
+	fetcher.setDesiredState("desired")
+	m, reg := newTestMetrics(t)
+	w := NewExternalWatcher(fetcher, WithDefaultPollInterval(24*time.Hour), WithPollJitter(0))
+	w.metrics = m
+	q := newTestRequestQueue()
+	t.Cleanup(q.ShutDown)
+	if err := w.Start(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	return w, func(name string) (n int) {
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range families {
+			for _, metric := range f.GetMetric() {
+				for _, l := range metric.GetLabel() {
+					if l.GetName() == "name" && l.GetValue() == name {
+						n++
+					}
+				}
+			}
+		}
+		return n
 	}
 }
