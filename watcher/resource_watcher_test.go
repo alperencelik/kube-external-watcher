@@ -588,6 +588,43 @@ func TestResourceWatcher_StatusUpdaterErrorDoesNotBlockPoll(t *testing.T) {
 	}
 }
 
+// A nil desired state means "nothing to compare", not "drift on every poll".
+func TestResourceWatcher_NilDesiredStateSkipsComparison(t *testing.T) {
+	fetcher := &testFetcherWithStatusUpdater{}
+	fetcher.setDesiredState("desired")
+	fetcher.setResourceState("different")
+	q := newTestRequestQueue()
+	defer q.ShutDown()
+	key := types.NamespacedName{Namespace: "default", Name: "observed"}
+	rw := newResourceWatcher(key, "rk", time.Hour, 0, fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
+	rw.queue = q
+	rw.poll(t.Context())
+	if _, ok := popRequest(q, time.Second); !ok {
+		t.Fatal("expected drift while there is a desired state")
+	}
+
+	fetcher.setDesiredState(nil)
+	rw.poll(t.Context())
+
+	if _, ok := popRequest(q, 50*time.Millisecond); ok {
+		t.Error("expected no reconcile without a desired state")
+	}
+	if _, ok := rw.getLastDrift(); ok {
+		t.Error("expected the old drift to be cleared")
+	}
+	if got := fetcher.statusCalls.Load(); got != 2 {
+		t.Errorf("status updates = %d, want 2", got)
+	}
+
+	fetcher.mu.Lock()
+	fetcher.resourceErr = ErrExternalResourceNotFound
+	fetcher.mu.Unlock()
+	rw.poll(t.Context())
+	if _, ok := popRequest(q, time.Second); !ok {
+		t.Error("expected a missing resource to be reported without a desired state too")
+	}
+}
+
 func TestResourceWatcher_LastDriftPopulatedAndCleared(t *testing.T) {
 	q := newTestRequestQueue()
 	fetcher := &testFetcher{}

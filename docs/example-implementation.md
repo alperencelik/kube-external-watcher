@@ -135,6 +135,22 @@ type DatabaseState struct {
 }
 ```
 
+### Optional: skip drift detection for some CRs
+
+Return `nil, nil` from `GetDesiredState`. Use this for a CR that you only want to observe.
+
+```go
+if db.Annotations["example.com/mode"] == "observe" {
+    return nil, nil
+}
+```
+
+What the watcher still does for this CR:
+
+- It fetches the external resource on each poll.
+- It runs `UpdateResourceStatus`, if you have it.
+- It starts a reconcile if the external resource does not exist.
+
 ### Optional: update the CR status on each poll
 
 Use this when you want live external data in `.status`, for example the power state or an IP address.

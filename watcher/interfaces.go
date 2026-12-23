@@ -27,6 +27,10 @@ type ResourceStateFetcher interface {
 	// corresponding to the given key. Implementations typically use a
 	// controller-runtime client.Reader to fetch the CR and extract the
 	// fields that should be compared against the external resource state.
+	//
+	// Return nil, nil to skip the comparison for this resource, for example
+	// for a CR that must only be observed. The status update still runs, and
+	// ErrExternalResourceNotFound still triggers reconciliation.
 	GetDesiredState(ctx context.Context, key types.NamespacedName) (any, error)
 
 	// FetchExternalResource retrieves the raw state from an external

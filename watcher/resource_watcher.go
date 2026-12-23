@@ -296,6 +296,13 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	rw.updateStatus(ctx, rawExternal)
 
+	if desired == nil {
+		// Nothing to compare: the fetcher skips drift detection for this one.
+		rw.clearLastDrift()
+		rw.metrics.incPollTotal(ns, name, "success")
+		return
+	}
+
 	actual, err := rw.fetcher.TransformExternalState(rawExternal)
 	if err != nil {
 		rw.logger.Error(err, "failed to transform external state")
