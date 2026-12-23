@@ -26,6 +26,8 @@ type DatabaseSpec struct {
 
     // PollInterval overrides the global poll interval for this resource.
     // If zero, the global default is used.
+    // +kubebuilder:validation:Type=string
+    // +kubebuilder:validation:Pattern=`^([0-9]{1,5}(\.[0-9]{1,9})?(h|m|s|ms)){1,4}$`
     PollInterval metav1.Duration `json:"pollInterval,omitempty"`
 }
 
@@ -46,6 +48,18 @@ type Database struct {
     Status DatabaseStatus `json:"status,omitempty"`
 }
 ```
+
+**Keep the `Pattern` marker on `PollInterval`.** Without it, one bad CR can stop your whole operator:
+
+1. A user writes `pollInterval: "30"` or `"1d"`. The API server accepts it.
+2. Go cannot parse the value, so the informer cannot read the list of CRs.
+3. A running operator gets no more updates for this kind. It still polls the CRs that it knows.
+4. After a restart, no controller starts, also not for other kinds. The operator stops after `CacheSyncTimeout` (default: 2 minutes).
+5. This continues until someone fixes the value.
+
+With the pattern, the API server rejects the bad value. `"30s"` and `"1h30m"` are correct.
+
+Do you have a released CRD with a `time.Duration` field? Do not change the type of that field. The stored numbers cause the same problem. A new API version does not help without a conversion webhook. Add a new field with a different name instead.
 
 ## 2. Implement `ResourceStateFetcher`
 
