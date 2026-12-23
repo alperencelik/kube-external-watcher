@@ -39,7 +39,7 @@ The informer event handler is set up in `Start()` via `cache.GetInformer()`. Thi
 
 One goroutine per registered resource:
 
-1. Initial poll on start.
+1. Initial poll after a short random delay, so that a restart does not call the external API for all resources at once. The delay is at most 3 seconds with the default `WithPollJitter`. A higher factor spreads the calls more. A factor of 0 removes the delay.
 2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted.
 3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context.
 4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues.

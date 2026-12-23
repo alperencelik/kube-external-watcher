@@ -296,6 +296,39 @@ func TestResourceWatcher_PollIntervalUpdate(t *testing.T) {
 	}
 }
 
+// All resources are registered at almost the same time at startup. Their first
+// polls must not all hit the external API at once.
+func TestResourceWatcher_InitialDelaySpreadsFirstPolls(t *testing.T) {
+	tests := []struct {
+		name     string
+		interval time.Duration
+		jitter   float64
+		max      time.Duration // exclusive; zero means no delay at all
+	}{
+		{"default interval", DefaultPollInterval, 0.1, 3 * time.Second},
+		{"short interval", 100 * time.Millisecond, 0.1, 10 * time.Millisecond},
+		{"long interval is capped", 12 * time.Hour, 0.1, 3 * time.Second},
+		{"jitter disabled", DefaultPollInterval, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rw := newResourceWatcher(types.NamespacedName{}, "rk", tt.interval, tt.jitter,
+				&testFetcher{}, NewDeepEqualComparator(), logr.Discard(), nil)
+			seen := map[time.Duration]bool{}
+			for range 100 {
+				d := rw.initialDelay()
+				if d < 0 || (d >= tt.max && d != 0) {
+					t.Fatalf("delay = %v, want a value in [0, %v)", d, tt.max)
+				}
+				seen[d] = true
+			}
+			if tt.max > 0 && len(seen) < 50 {
+				t.Errorf("only %d different delays in 100 tries, want them spread", len(seen))
+			}
+		})
+	}
+}
+
 func TestResourceWatcher_TransformAppliedBeforeComparison(t *testing.T) {
 	type desiredState struct {
 		Engine        string
