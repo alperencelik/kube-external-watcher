@@ -36,11 +36,17 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Test
-        run: go test ./... -race -v
-
-      - name: Coverage
+      - name: Test and coverage with the lowest supported Go version
         run: go test ./... -coverprofile=coverage.out -covermode=atomic
+
+      # In Go 1.26, the race detector can crash in tests that use synctest.
+      # See https://go.dev/issue/76691.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - name: Test with the race detector
+        run: go test ./... -race -v
 
       - name: Upload coverage
         uses: codecov/codecov-action@v5

@@ -58,6 +58,9 @@ func (f *limitFetcher) startsOf(id int) []time.Duration {
 
 // startLimitTest starts a watcher without jitter and with a poll interval of
 // one hour in the bubble of t.
+//
+// Use few resources and few polls. In Go 1.26, the race detector can crash if
+// many timers run in one bubble (https://go.dev/issue/76691).
 func startLimitTest(t *testing.T, fetch func(context.Context, int) (any, error), opts ...Option) (*ExternalWatcher, *limitFetcher) {
 	t.Helper()
 	f := &limitFetcher{fetch: fetch, t0: time.Now(), starts: map[int][]time.Duration{}}
@@ -286,47 +289,46 @@ func TestPollLimit_PollNow(t *testing.T) {
 	}
 }
 
-// Calls that hang must not slow down the healthy resources for a long time. The
-// rule must also work without the backoff.
+// Calls that hang must not take the places of the healthy resources. The rule
+// must also work without the backoff.
 func TestPollLimit_FailingResourcesGetHalfOfThePlaces(t *testing.T) {
-	for _, tt := range []struct{ n, most int }{{10, 5}, {3, 1}, {1, 1}} {
+	const resources = 20 // of each kind
+	for _, tt := range []struct{ n, failing int }{{10, 5}, {3, 1}, {1, 1}} {
 		synctest.Test(t, func(t *testing.T) {
-			var running, most atomic.Int64
+			var failing, healthy atomic.Int64 // polls that run
+			t0 := time.Now()
 			w, f := startLimitTest(t, func(ctx context.Context, id int) (any, error) {
-				if id == 0 {
-					return "same", nil
+				running, err := &healthy, error(nil)
+				if id < resources {
+					running, err = &failing, errAPIDown
 				}
-				if n := running.Add(1); n > most.Load() {
-					most.Store(n)
+				if time.Since(t0) >= 30*time.Second { // the second poll hangs
+					running.Add(1)
+					defer running.Add(-1)
+					<-ctx.Done()
 				}
-				time.Sleep(50 * time.Second) // less than the timeout, so no overlap
-				running.Add(-1)
-				return nil, errAPIDown
+				return "same", err
 			}, WithMaxConcurrentPolls(tt.n), WithMaxPollBackoff(0), WithDefaultPollInterval(30*time.Second))
-			for i := range 100 {
+			for i := range 2 * resources {
+				if i == resources {
+					time.Sleep(time.Second) // the failing resources are first in the line
+				}
 				w.Register(limitKey(i), ResourceConfig{ResourceKey: i})
 			}
-			time.Sleep(2 * time.Hour) // each resource must fail once before the rule helps
-			most.Store(0)
-			time.Sleep(2 * time.Hour)
-			if got := most.Load(); got != int64(tt.most) {
-				t.Errorf("limit %d: up to %d polls of failing resources ran at the same time, want %d", tt.n, got, tt.most)
+			time.Sleep(40 * time.Second)
+			synctest.Wait()
+			if a, b := failing.Load(), healthy.Load(); a != int64(tt.failing) || b != int64(tt.n-tt.failing) {
+				t.Errorf("limit %d: %d polls of failing and %d of healthy resources run, want %d and %d", tt.n, a, b, tt.failing, tt.n-tt.failing)
 			}
-			f.mu.Lock()
-			if f.most > tt.n {
-				t.Errorf("limit %d: %d polls ran at the same time", tt.n, f.most)
-			}
-			f.mu.Unlock()
-			polls := f.startsOf(0)
-			if last := polls[len(polls)-1] - polls[len(polls)-2]; tt.n > 1 && last > 30*time.Second {
-				t.Errorf("limit %d: the healthy resource waits %v between two polls", tt.n, last)
-			}
-			for i := range 100 {
+			for i := range 2 * resources {
 				w.Unregister(limitKey(i))
 			}
-			time.Sleep(time.Minute)
+			synctest.Wait()
 			if a, b := len(w.pollLimit.places), len(w.pollLimit.failing); a+b != 0 {
 				t.Errorf("%d and %d places are still taken", a, b)
+			}
+			if f.most > tt.n {
+				t.Errorf("limit %d: %d polls ran at the same time", tt.n, f.most)
 			}
 		})
 	}
@@ -402,19 +404,21 @@ func TestPollLimit_LogsThatPollsAreLate(t *testing.T) {
 		want  int // logs in 35 minutes
 	}{
 		{"enough", func(context.Context, int) (any, error) { return "same", nil }, 0},
-		{"too low", oneSecond, 4},
+		// Polls are late after 5, 16, 22, 28 and 34 minutes. The logs come after
+		// 5, 16 and 28 minutes.
+		{"too low", func(context.Context, int) (any, error) { time.Sleep(6 * time.Minute); return "same", nil }, 3},
 		{"all polls hang", func(ctx context.Context, _ int) (any, error) { <-ctx.Done(); return nil, ctx.Err() }, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var logs atomic.Int64
 				logger := funcr.New(func(_, args string) {
-					if strings.Contains(args, `"maxConcurrentPolls"=2 "pollInterval"="10s"`) {
+					if strings.Contains(args, `"maxConcurrentPolls"=2 "pollInterval"="5m0s"`) {
 						logs.Add(1)
 					}
 				}, funcr.Options{})
-				w, _ := startLimitTest(t, tt.fetch, WithLogger(logger), WithMaxConcurrentPolls(2), WithPollTimeout(0), WithDefaultPollInterval(10*time.Second))
-				for i := range 100 {
+				w, _ := startLimitTest(t, tt.fetch, WithLogger(logger), WithMaxConcurrentPolls(2), WithPollTimeout(0), WithDefaultPollInterval(5*time.Minute))
+				for i := range 6 {
 					w.Register(limitKey(i), ResourceConfig{ResourceKey: i})
 				}
 				time.Sleep(35 * time.Minute)
