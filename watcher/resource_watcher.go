@@ -264,7 +264,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	// One limit for the whole poll, not one per call: the external resource
 	// can still need its context after the fetch, for example to read a body.
-	ctx, cancel := withTimeout(ctx, rw.pollTimeout)
+	ctx, cancel := withTimeout(ctx, rw.pollTimeout, rw.logger)
 	defer cancel()
 
 	desired, err := rw.fetcher.GetDesiredState(ctx, rw.key)
