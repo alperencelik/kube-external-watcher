@@ -29,6 +29,18 @@ func TestWithPollJitter(t *testing.T) {
 	}
 }
 
+func TestWithPollTimeout(t *testing.T) {
+	if got := NewExternalWatcher(&testFetcher{}).pollTimeout; got != DefaultPollTimeout {
+		t.Errorf("default pollTimeout = %v, want %v", got, DefaultPollTimeout)
+	}
+	w := NewExternalWatcher(&testFetcher{}, WithPollTimeout(0))
+	ctx, cancel := withTimeout(t.Context(), w.pollTimeout)
+	defer cancel()
+	if _, limited := ctx.Deadline(); limited {
+		t.Error("expected no deadline when the timeout is disabled")
+	}
+}
+
 func TestReadinessRetryConfig_JitterDefaults(t *testing.T) {
 	ptrTo := func(v float64) *float64 { return &v }
 	tests := []struct {

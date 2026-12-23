@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"context"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -48,6 +49,31 @@ func WithPollJitter(factor float64) Option {
 		}
 		w.pollJitter = factor
 	}
+}
+
+// DefaultPollTimeout is the default time limit for one poll.
+const DefaultPollTimeout = time.Minute
+
+// WithPollTimeout limits how long one poll of a resource can take. The next
+// poll of a resource starts only after the current one ends, so without a
+// limit one call that hangs stops drift detection for that resource. The
+// limit also applies to each IsResourceReadyToWatch call by auto-register.
+//
+// The limit is the deadline of the context that the fetcher methods get. It
+// has no effect on a fetcher that ignores its context. Defaults to
+// DefaultPollTimeout; pass 0 to disable the limit.
+func WithPollTimeout(d time.Duration) Option {
+	return func(w *ExternalWatcher) {
+		w.pollTimeout = d
+	}
+}
+
+// withTimeout is context.WithTimeout, where a non-positive d means no limit.
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 // WithComparator sets a custom StateComparator. If not set,

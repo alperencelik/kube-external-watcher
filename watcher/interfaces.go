@@ -42,6 +42,9 @@ type ResourceStateFetcher interface {
 	// Return ErrExternalResourceNotFound when the resource does not
 	// exist, so the watcher can trigger reconciliation. Any other error
 	// is logged and retried on the next poll.
+	//
+	// Pass ctx to the external call. It ends after WithPollTimeout, so that
+	// a call that hangs can't stop drift detection for this resource.
 	FetchExternalResource(ctx context.Context, objKey any) (any, error)
 
 	// TransformExternalState normalizes the raw external API response

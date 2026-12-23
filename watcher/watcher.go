@@ -30,6 +30,7 @@ type ExternalWatcher struct {
 
 	defaultPollInterval time.Duration
 	pollJitter          float64
+	pollTimeout         time.Duration
 	logger              logr.Logger
 	metrics             *metricsCollector
 
@@ -59,6 +60,7 @@ var (
 func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalWatcher {
 	w := &ExternalWatcher{
 		fetcher:             fetcher,
+		pollTimeout:         DefaultPollTimeout,
 		comparator:          NewDeepEqualComparator(),
 		defaultPollInterval: DefaultPollInterval,
 		pollJitter:          DefaultPollJitter,
@@ -176,6 +178,7 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 	rw := newResourceWatcher(key, config.ResourceKey, pollInterval, w.pollJitter,
 		w.fetcher, w.comparator, w.logger.WithValues("resource", key.String()),
 		w.metrics)
+	rw.pollTimeout = w.pollTimeout
 	if w.autoRegister != nil {
 		rw.resolveKey = func(ctx context.Context) (any, error) {
 			return w.latestResourceKey(ctx, key)
