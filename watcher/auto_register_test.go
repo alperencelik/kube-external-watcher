@@ -3,15 +3,20 @@ package watcher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -369,6 +374,100 @@ func TestAutoRegister_DeleteTombstoneHandled(t *testing.T) {
 
 	if w.IsRegistered(key) {
 		t.Error("expected resource to be unregistered after tombstone Delete")
+	}
+}
+
+// lateCRDCache reports a missing CRD for the first calls.
+type lateCRDCache struct {
+	*fakeCache
+	missing int
+}
+
+func (c *lateCRDCache) GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
+	if c.missing > 0 {
+		c.missing--
+		return nil, fmt.Errorf("get informer: %w", &meta.NoKindMatchError{GroupKind: schema.GroupKind{Kind: "Widget"}})
+	}
+	return c.fakeCache.GetInformer(ctx, obj, opts...)
+}
+
+// An operator can start before its CRDs are installed. The watches of
+// controller-runtime wait for the CRD, so auto-register must not fail first.
+func TestAutoRegister_StartWaitsForMissingCRD(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fi := &fakeInformer{}
+		w := NewExternalWatcher(&testFetcher{ready: true},
+			WithAutoRegister(&lateCRDCache{&fakeCache{informer: fi}, 2}, &corev1.ConfigMap{},
+				func(client.Object) ResourceConfig { return ResourceConfig{ResourceKey: "rk"} }))
+		q := newTestRequestQueue()
+		defer q.ShutDown()
+
+		start := time.Now()
+		if err := w.Start(t.Context(), q); err != nil {
+			t.Fatalf("expected Start to wait for the CRD, got: %v", err)
+		}
+		if got := time.Since(start); got != 2*crdRetryInterval {
+			t.Errorf("Start took %v, want %v", got, 2*crdRetryInterval)
+		}
+		fi.handler.OnAdd(newTestObj("a"), false)
+		if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "a"}) {
+			t.Error("expected auto-register to work after the CRD is installed")
+		}
+	})
+}
+
+// The controller cancels the context when it gives up or shuts down.
+func TestAutoRegister_StartStopsWaitingWhenCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := NewExternalWatcher(&testFetcher{},
+			WithAutoRegister(&lateCRDCache{&fakeCache{informer: &fakeInformer{}}, 1000}, &corev1.ConfigMap{},
+				func(client.Object) ResourceConfig { return ResourceConfig{} }))
+		q := newTestRequestQueue()
+		defer q.ShutDown()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := w.Start(ctx, q); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Start returned %v, want the context error", err)
+		}
+	})
+}
+
+// If Start takes too long, controller-runtime prints the watcher in its error.
+// That must name the watched type and not show the fields of the fetcher.
+func TestExternalWatcher_StringHidesFetcher(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
+	widget := &unstructured.Unstructured{}
+	widget.SetGroupVersionKind(gvk)
+	widgetMeta := &metav1.PartialObjectMetadata{}
+	widgetMeta.SetGroupVersionKind(gvk)
+	fetcher := &struct {
+		testFetcher
+		token string
+	}{token: "s3cret"}
+
+	tests := []struct {
+		name string
+		obj  client.Object // nil means no auto-register
+		want string
+	}{
+		{"manual", nil, "external watcher"},
+		{"typed", &corev1.ConfigMap{}, "external watcher: *v1.ConfigMap"},
+		{"unstructured", widget, "external watcher: example.com/v1, Kind=Widget"},
+		{"metadata only", widgetMeta, "external watcher: example.com/v1, Kind=Widget"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []Option
+			if tt.obj != nil {
+				opts = append(opts, WithAutoRegister(&fakeCache{}, tt.obj, nil))
+			}
+			w := NewExternalWatcher(fetcher, opts...)
+			for _, verb := range []string{"%s", "%v"} { // controller-runtime uses both
+				if got := fmt.Sprintf(verb, w); got != tt.want {
+					t.Errorf("%s printed %q, want %q", verb, got, tt.want)
+				}
+			}
+		})
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -79,11 +81,25 @@ func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalW
 	return w
 }
 
+// String names the watcher in the logs and errors of controller-runtime.
+// Without it, they print the whole struct, with the fields of the fetcher.
+func (w *ExternalWatcher) String() string {
+	if w.autoRegister == nil {
+		return "external watcher"
+	}
+	switch obj := w.autoRegister.obj.(type) {
+	case *unstructured.Unstructured, *metav1.PartialObjectMetadata:
+		return fmt.Sprintf("external watcher: %s", obj.GetObjectKind().GroupVersionKind())
+	default:
+		return fmt.Sprintf("external watcher: %T", obj)
+	}
+}
+
 // Start implements source.Source. Called by controller-runtime when the
-// owning controller starts. Start is non-blocking: it sets up the auto-
-// register informer (if configured), spawns pre-registered resource
-// watchers, and returns. Drift events are enqueued onto queue as
-// reconcile.Requests.
+// owning controller starts. It sets up the auto-register informer (if
+// configured), spawns pre-registered resource watchers, and returns. With
+// auto-register it waits for the informer, and for the CRD if that is not
+// installed yet. Drift events are enqueued onto queue as reconcile.Requests.
 func (w *ExternalWatcher) Start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
 	// Make sure users can call start only once
 	w.mu.Lock()
