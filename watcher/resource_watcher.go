@@ -61,6 +61,10 @@ type resourceWatcher struct {
 	mu           sync.Mutex
 	pollInterval time.Duration
 
+	// rejectedInterval is the last invalid interval that doRegister logged,
+	// or zero. The mutex of ExternalWatcher guards it.
+	rejectedInterval time.Duration
+
 	// intervalChanged wakes up run after pollInterval changed.
 	intervalChanged chan struct{}
 

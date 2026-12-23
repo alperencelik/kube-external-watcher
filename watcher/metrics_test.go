@@ -3,11 +3,13 @@ package watcher
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"k8s.io/apimachinery/pkg/types"
@@ -270,6 +272,57 @@ func TestPollInterval_TooShortUsesDefault(t *testing.T) {
 				w.Register(key, ResourceConfig{ResourceKey: "rk", PollInterval: tt.own})
 				if got := w.watchers[key].currentPollInterval(); got != tt.wants {
 					t.Errorf("poll interval = %v, want %v", got, tt.wants)
+				}
+			}
+		})
+	}
+}
+
+// Reconcilers call Register each time. One wrong value must not log an error
+// on each reconcile, and one wrong default must not log it for each resource.
+func TestPollInterval_TooShortIsLoggedOnce(t *testing.T) {
+	const own, global = "\"poll interval is too short", "\"default poll interval is too short"
+	tests := []struct {
+		name      string
+		global    time.Duration
+		intervals []time.Duration // one Register call each, for two resources
+		want      map[string]int
+	}{
+		{"same value again", time.Minute, []time.Duration{30, 30, 30}, map[string]int{own: 2}},
+		{"negative value", time.Minute, []time.Duration{-1, -1}, map[string]int{own: 2}},
+		{"other wrong value", time.Minute, []time.Duration{30, 60, 60}, map[string]int{own: 4}},
+		{"wrong after the default", time.Minute, []time.Duration{0, 30, 30}, map[string]int{own: 2}},
+		{"wrong again after a fix", time.Minute, []time.Duration{30, time.Hour, 30}, map[string]int{own: 4}},
+		{"wrong default", 30, []time.Duration{0, 0, 0}, map[string]int{global: 1}},
+		{"valid values", time.Minute, []time.Duration{0, time.Hour, 0}, map[string]int{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs []string
+			logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
+			w := NewExternalWatcher(&testFetcher{}, WithLogger(logger), WithDefaultPollInterval(tt.global))
+			for _, interval := range tt.intervals {
+				for _, name := range []string{"a", "b"} {
+					w.Register(types.NamespacedName{Namespace: "default", Name: name},
+						ResourceConfig{ResourceKey: "rk", PollInterval: interval})
+				}
+			}
+			q := newTestRequestQueue()
+			defer q.ShutDown()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel() // Start must check the default, but no poll is needed
+			if err := w.Start(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+			for _, msg := range []string{own, global} {
+				got := 0
+				for _, l := range logs {
+					if strings.Contains(l, msg) {
+						got++
+					}
+				}
+				if got != tt.want[msg] {
+					t.Errorf("logged %s %d times, want %d: %v", msg, got, tt.want[msg], logs)
 				}
 			}
 		})

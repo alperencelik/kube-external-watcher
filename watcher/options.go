@@ -28,7 +28,9 @@ type Option func(*ExternalWatcher)
 // Per-resource intervals in ResourceConfig take precedence.
 //
 // Non-positive values are ignored — a zero interval (easy to pass from an
-// unset config field) would spin every watcher goroutine.
+// unset config field) would spin every watcher goroutine. A positive value
+// below one millisecond is an error: Start logs it, and the watcher uses
+// DefaultPollInterval.
 func WithDefaultPollInterval(d time.Duration) Option {
 	return func(w *ExternalWatcher) {
 		if d <= 0 {
