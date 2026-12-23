@@ -11,6 +11,7 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
@@ -68,7 +69,7 @@ func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalW
 		comparator:          NewDeepEqualComparator(),
 		defaultPollInterval: DefaultPollInterval,
 		pollJitter:          DefaultPollJitter,
-		logger:              logr.Discard(),
+		logger:              ctrllog.Log.WithName("external-watcher"),
 		watchers:            make(map[types.NamespacedName]*resourceWatcher),
 		expiring:            make(map[types.NamespacedName]*resourceWatcher),
 	}

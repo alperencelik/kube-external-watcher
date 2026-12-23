@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"fmt"
+	"reflect"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -26,7 +27,8 @@ func NewDeepEqualComparator(opts ...cmp.Option) *DeepEqualComparator {
 
 // HasDrifted returns true if the desired and actual state differ per
 // cmp.Equal, indicating the external resource has drifted from the
-// desired Kubernetes state.
+// desired Kubernetes state. It returns an error if the two states have
+// different types.
 func (c *DeepEqualComparator) HasDrifted(desired, actual any) (drifted bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -35,7 +37,16 @@ func (c *DeepEqualComparator) HasDrifted(desired, actual any) (drifted bool, err
 				"need cmp.Options such as cmpopts.IgnoreUnexported)", r)
 		}
 	}()
-	return !cmp.Equal(desired, actual, c.opts...), nil
+	if cmp.Equal(desired, actual, c.opts...) {
+		return false, nil
+	}
+	// cmp finds values of different types unequal, whatever they contain. That
+	// is a bug in the fetcher, and as drift it would never go away.
+	if desired != nil && actual != nil && reflect.TypeOf(desired) != reflect.TypeOf(actual) {
+		return false, fmt.Errorf("cannot compare desired state of type %T with external state of type %T: "+
+			"GetDesiredState and TransformExternalState must return the same type", desired, actual)
+	}
+	return true, nil
 }
 
 // Diff returns the difference between the desired and actual state.

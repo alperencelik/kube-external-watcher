@@ -84,7 +84,9 @@ func WithComparator(c StateComparator) Option {
 	}
 }
 
-// WithLogger sets a structured logger. If not set, a no-op logger is used.
+// WithLogger sets a structured logger. If not set, the watcher uses the
+// controller-runtime logger (ctrl.SetLogger) with the name "external-watcher",
+// so that failed polls are visible. Pass logr.Discard() for no logs.
 func WithLogger(l logr.Logger) Option {
 	return func(w *ExternalWatcher) {
 		w.logger = l

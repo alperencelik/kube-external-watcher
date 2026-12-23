@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
@@ -59,6 +60,26 @@ func TestDeepEqualComparator_OneNil(t *testing.T) {
 	}
 	if !drifted {
 		t.Error("expected drift when desired state is nil but external state is not")
+	}
+}
+
+// A type mismatch is a mistake in the fetcher. Reported as drift, it would
+// start a reconcile on every poll and no reconcile could fix it.
+func TestDeepEqualComparator_TypeMismatchIsError(t *testing.T) {
+	type state struct{ A int }
+
+	drifted, err := NewDeepEqualComparator().HasDrifted(state{1}, &state{1})
+	if err == nil {
+		t.Error("expected an error for state and *state")
+	}
+	if drifted {
+		t.Error("expected no drift when the states can't be compared")
+	}
+
+	// Options can still make different types comparable.
+	anyEqual := cmp.FilterPath(func(cmp.Path) bool { return true }, cmp.Comparer(func(_, _ any) bool { return true }))
+	if drifted, err := NewDeepEqualComparator(anyEqual).HasDrifted(state{1}, &state{1}); drifted || err != nil {
+		t.Errorf("drifted = %v, err = %v, want the comparer to decide", drifted, err)
 	}
 }
 

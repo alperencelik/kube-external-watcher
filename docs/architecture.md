@@ -6,7 +6,7 @@ Currently there is only watcher/ package, which contains all core logic. The mai
 
 - `ResourceStateFetcher` — User implements `GetDesiredState`, `FetchExternalResource`, `TransformExternalState`, and `IsResourceReadyToWatch` to bridge Kubernetes and external resource state. `TransformExternalState` normalizes the raw external API response into the same shape as the desired state.
 - `ResourceStatusUpdater` — Optional. `UpdateResourceStatus` runs after each successful fetch, with or without drift. Your controller must ignore status-only updates, or each poll starts a reconcile. See [Update the CR status on each poll](example-implementation.md#optional-update-the-cr-status-on-each-poll).
-- `StateComparator` — `HasDrifted(desired, actual any) (bool, error)`. Receives two same-shaped values (transform is applied upstream by the fetcher for type conversion) and determines if drift occurred. Returns a bool and an error (error = unable to compare, do not trigger reconciliation, but log the error).
+- `StateComparator` — `HasDrifted(desired, actual any) (bool, error)`. Receives two same-shaped values (transform is applied upstream by the fetcher for type conversion) and determines if drift occurred. Returns a bool and an error (error = unable to compare, do not trigger reconciliation, but log the error). The default comparator returns an error if the two values have different Go types, for example `State` and `*State`.
 - `WatcherManager` — `Register(key, ResourceConfig)`, `Unregister(key)`, `IsRegistered(key) bool`.
 - `ResourceConfig` — Per-resource config. `PollInterval` (zero = global default).
 
