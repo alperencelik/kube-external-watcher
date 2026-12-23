@@ -326,7 +326,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 		// The change can be the replacement of the resource, so a missing one
 		// is not drift. If it is really gone, a poll after the change finds it.
 		if errors.Is(err, ErrInProgress) || inProgress && notFound {
-			rw.skipInProgress()
+			rw.skipInProgress(!notFound)
 			return
 		}
 		if notFound {
@@ -342,7 +342,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	rw.updateStatus(ctx, rawExternal)
 
 	if inProgress {
-		rw.skipInProgress()
+		rw.skipInProgress(true)
 		return
 	}
 	if desired == nil {
@@ -354,7 +354,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	actual, err := rw.fetcher.TransformExternalState(rawExternal)
 	if errors.Is(err, ErrInProgress) {
-		rw.skipInProgress()
+		rw.skipInProgress(true)
 		return
 	}
 	if err != nil {
@@ -387,8 +387,13 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 }
 
 // skipInProgress ends a poll that found a change in progress. LastDrift stays,
-// because the poll compared nothing.
-func (rw *resourceWatcher) skipInProgress() {
+// because the poll compared nothing. The exception is an old not-found, if the
+// poll found the resource (exists): a reconciler that still sees it can create
+// the resource a second time.
+func (rw *resourceWatcher) skipInProgress(exists bool) {
+	if d, ok := rw.getLastDrift(); ok && exists && d.Reason == DriftReasonNotFound {
+		rw.clearLastDrift() // only this goroutine records drift, so it is still d
+	}
 	rw.logger.V(1).Info("a change is in progress, skipping the comparison")
 	rw.metrics.incPollTotal(rw.key.Namespace, rw.key.Name, "in_progress")
 }

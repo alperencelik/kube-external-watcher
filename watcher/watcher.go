@@ -342,7 +342,8 @@ func (w *ExternalWatcher) PollNow(key types.NamespacedName) {
 // finds the resource but GetDesiredState returned nil, nil, and when the
 // ResourceKey changes, because the drift was about the previous external
 // resource. A poll that ends with ErrInProgress or another error keeps the
-// entry. Goroutine-safe.
+// entry. But ErrInProgress clears a DriftReasonNotFound if the poll found the
+// resource. Goroutine-safe.
 func (w *ExternalWatcher) LastDrift(key types.NamespacedName) (DriftInfo, bool) {
 	w.mu.RLock()
 	rw, ok := w.watchers[key]

@@ -209,7 +209,7 @@ Know these facts:
 - `ObservedGeneration` does not show a slow fix of drift, because the spec did not change. Use the external state or your own status field for that.
 - If the change never ends, the watcher never reports drift. To see this, turn on metrics with `watcher.WithMetrics("database")`. Then check `kube_external_watcher_poll_total{result="in_progress"}`.
 - With `ErrInProgress` from `GetDesiredState`, the watcher also does not report a missing resource. Do you need that report? Return `nil, nil`.
-- `LastDrift` keeps its value during the change.
+- `LastDrift` keeps its value during the change. Only an old `NotFound` goes away, when a poll finds the resource again.
 
 ### Optional: poll soon after a change or a webhook
 
@@ -621,5 +621,5 @@ Notes:
   - A poll finds the resource, and `GetDesiredState` returns `nil, nil`.
   - The `ResourceKey` changes.
   - The resource is unregistered, by you or by auto-register.
-- A poll that ends with `ErrInProgress` or another error does not clear it.
+- A poll that ends with `ErrInProgress` or another error does not clear it. The exception is an old `NotFound`: `ErrInProgress` clears it if the poll found the resource.
 - After you create the resource again, `LastDrift` can still show `NotFound` until the next poll. Check your own status before you create it one more time.

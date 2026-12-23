@@ -23,7 +23,8 @@ var ErrExternalResourceNotFound = errors.New("external resource not found")
 // ErrInProgress is returned (optionally wrapped with %w) by GetDesiredState,
 // FetchExternalResource or TransformExternalState while a wanted change is not
 // complete, for example a resize that takes minutes. The poll then compares
-// nothing, reports no drift, logs no error and leaves LastDrift as it is.
+// nothing, reports no drift, logs no error and leaves LastDrift as it is. Only
+// an old DriftReasonNotFound goes away, if the resource exists again.
 //
 //   - GetDesiredState: for a change that the CR shows. The status update still
 //     runs. A missing external resource is not reported, because the change can

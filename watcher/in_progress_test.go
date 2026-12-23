@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 )
 
@@ -92,6 +93,38 @@ func TestInProgress_Poll(t *testing.T) {
 			}
 			if ok && (d == before) == tt.drift {
 				t.Errorf("LastDrift = %v, want the earlier drift: %v", d, !tt.drift)
+			}
+		})
+	}
+}
+
+// A poll that finds the resource proves that an old not-found is wrong. A
+// reconciler that still sees it can create the resource again.
+func TestInProgress_ClearsOldNotFound(t *testing.T) {
+	for _, tt := range []struct {
+		name                      string
+		desired, fetch, transform error
+		reason                    DriftReason
+		cleared                   bool
+	}{
+		{name: "desired state", desired: ErrInProgress, reason: DriftReasonNotFound, cleared: true},
+		{name: "fetch", fetch: ErrInProgress, reason: DriftReasonNotFound, cleared: true},
+		{name: "transform", transform: ErrInProgress, reason: DriftReasonNotFound, cleared: true},
+		{name: "still gone", desired: ErrInProgress, fetch: ErrExternalResourceNotFound, reason: DriftReasonNotFound},
+		{name: "outage", desired: ErrInProgress, fetch: errors.New("outage"), reason: DriftReasonNotFound},
+		{name: "other drift", desired: ErrInProgress, reason: DriftReasonStateMismatch},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := sameState()
+			f.desiredErr, f.resourceErr = tt.desired, tt.fetch
+			f.transformFn = func(raw any) (any, error) { return raw, tt.transform }
+			rw := newResourceWatcher(pollNowKey, "id", time.Hour, 0, f, NewDeepEqualComparator(), logr.Discard(), nil)
+			rw.setLastDrift(DriftInfo{Key: pollNowKey, Reason: tt.reason})
+
+			rw.poll(t.Context())
+
+			if _, ok := rw.getLastDrift(); ok == tt.cleared {
+				t.Errorf("LastDrift exists = %v, want %v", ok, !tt.cleared)
 			}
 		})
 	}
