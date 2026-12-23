@@ -12,12 +12,31 @@ import (
 // FetchExternalResource when the external system confirms the resource
 // does not exist. The watcher treats it as drift rather than a fetch
 // failure: it records a DriftInfo with DriftReasonNotFound and triggers
-// reconciliation on every poll until the resource is back.
+// reconciliation on every poll until the resource is back. The exception is a
+// poll where GetDesiredState returns ErrInProgress.
 //
 // Only return it for a definite not-found. Errors from timeouts, outages
 // or wrong credentials must stay ordinary errors, otherwise a controller
 // may recreate a resource that still exists.
 var ErrExternalResourceNotFound = errors.New("external resource not found")
+
+// ErrInProgress is returned (optionally wrapped with %w) by GetDesiredState,
+// FetchExternalResource or TransformExternalState while a wanted change is not
+// complete, for example a resize that takes minutes. The poll then compares
+// nothing, reports no drift, logs no error and leaves LastDrift as it is.
+//
+//   - GetDesiredState: for a change that the CR shows. The status update still
+//     runs. A missing external resource is not reported, because the change can
+//     be its replacement. To get that report, return nil, nil.
+//   - TransformExternalState: for a change that the external state shows. The
+//     status update runs before it.
+//   - FetchExternalResource: if the resource exists, but has no state to
+//     return yet. No status update runs.
+//
+// The watcher finds no drift for as long as a method returns it. With
+// WithMetrics, kube_external_watcher_poll_total counts such polls with the
+// result "in_progress".
+var ErrInProgress = errors.New("change in progress")
 
 // ResourceStateFetcher bridges Kubernetes and external resource state
 // for drift detection. Users implement this interface to provide the
@@ -31,6 +50,9 @@ type ResourceStateFetcher interface {
 	// Return nil, nil to skip the comparison for this resource, for example
 	// for a CR that must only be observed. The status update still runs, and
 	// ErrExternalResourceNotFound still triggers reconciliation.
+	//
+	// Return ErrInProgress while your reconciler applies a change, for example
+	// while status.observedGeneration is not equal to metadata.generation.
 	GetDesiredState(ctx context.Context, key types.NamespacedName) (any, error)
 
 	// FetchExternalResource retrieves the raw state from an external
@@ -44,8 +66,9 @@ type ResourceStateFetcher interface {
 	// comparison.
 	//
 	// Return ErrExternalResourceNotFound when the resource does not
-	// exist, so the watcher can trigger reconciliation. Any other error
-	// is logged and retried on the next poll.
+	// exist, so the watcher can trigger reconciliation. Return ErrInProgress
+	// if it exists but has no state to return yet. Any other error is logged
+	// and retried on the next poll.
 	//
 	// Pass ctx to the external call. It ends after WithPollTimeout, so that
 	// a call that hangs can't stop drift detection for this resource.
@@ -56,6 +79,8 @@ type ResourceStateFetcher interface {
 	// state (from GetDesiredState), so both sides can be compared
 	// like-for-like by the StateComparator. Called in the poll loop
 	// after FetchExternalResource and before HasDrifted.
+	//
+	// Return ErrInProgress for a temporary external state, such as "Resizing".
 	TransformExternalState(raw any) (any, error)
 
 	// IsResourceReadyToWatch returns whether the resource identified by

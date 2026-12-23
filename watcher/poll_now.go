@@ -8,8 +8,8 @@ import (
 
 // pollNowDelay is the shortest time from a PollNow call to its poll. Right
 // after a status write, the informer cache can still return the old status. A
-// poll that reads it is lost: it compares the old state, and nothing asks for
-// another poll.
+// poll that reads it is lost: it finds the change in progress, and nothing asks
+// for another poll.
 const pollNowDelay = time.Second
 
 // pollNowSchedule decides when run polls for PollNow.

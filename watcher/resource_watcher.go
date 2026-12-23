@@ -305,7 +305,8 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	defer cancel()
 
 	desired, err := rw.fetcher.GetDesiredState(ctx, rw.key)
-	if err != nil {
+	inProgress := errors.Is(err, ErrInProgress)
+	if err != nil && !inProgress {
 		rw.logger.Error(err, "failed to fetch desired state")
 		rw.metrics.incPollTotal(ns, name, "error")
 		return
@@ -321,7 +322,14 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		if errors.Is(err, ErrExternalResourceNotFound) {
+		notFound := errors.Is(err, ErrExternalResourceNotFound)
+		// The change can be the replacement of the resource, so a missing one
+		// is not drift. If it is really gone, a poll after the change finds it.
+		if errors.Is(err, ErrInProgress) || inProgress && notFound {
+			rw.skipInProgress()
+			return
+		}
+		if notFound {
 			rw.handleNotFound(ctx, polledKey, keyGen)
 			return
 		}
@@ -333,6 +341,10 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	rw.updateStatus(ctx, rawExternal)
 
+	if inProgress {
+		rw.skipInProgress()
+		return
+	}
 	if desired == nil {
 		// Nothing to compare: the fetcher skips drift detection for this one.
 		rw.clearLastDrift()
@@ -341,6 +353,10 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	}
 
 	actual, err := rw.fetcher.TransformExternalState(rawExternal)
+	if errors.Is(err, ErrInProgress) {
+		rw.skipInProgress()
+		return
+	}
 	if err != nil {
 		rw.logger.Error(err, "failed to transform external state")
 		rw.metrics.incPollTotal(ns, name, "error")
@@ -368,6 +384,13 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	}
 
 	rw.metrics.incPollTotal(ns, name, "success")
+}
+
+// skipInProgress ends a poll that found a change in progress. LastDrift stays,
+// because the poll compared nothing.
+func (rw *resourceWatcher) skipInProgress() {
+	rw.logger.V(1).Info("a change is in progress, skipping the comparison")
+	rw.metrics.incPollTotal(rw.key.Namespace, rw.key.Name, "in_progress")
 }
 
 // isCurrent reports whether a poll that read the key at keyGen can still use

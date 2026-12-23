@@ -165,6 +165,52 @@ What the watcher still does for this CR:
 - It runs `UpdateResourceStatus`, if you have it.
 - It starts a reconcile if the external resource does not exist.
 
+### Optional: no drift while a change is in progress
+
+Use this if a change takes longer than a moment, for example a resize of 5 minutes. Without it, each poll in that time reports drift.
+
+**Step 1.** Return `ErrInProgress` while the change runs. Use the place that knows it.
+
+The external state shows the change. This is the best place:
+
+```go
+// In TransformExternalState:
+if instance.State == "Resizing" {
+    return nil, watcher.ErrInProgress
+}
+```
+
+Or only your CR shows the change:
+
+```go
+// In GetDesiredState, after you read the CR:
+if db.Status.ObservedGeneration != db.Generation {
+    return nil, watcher.ErrInProgress
+}
+```
+
+For this, add the field `ObservedGeneration int64` with the JSON name `observedGeneration` to `DatabaseStatus`.
+
+**Step 2.** When the change is complete, write the status. Then call `PollNow`.
+
+```go
+db.Status.ObservedGeneration = db.Generation
+if err := r.Status().Update(ctx, &db); err != nil {
+    return ctrl.Result{}, err
+}
+r.Watcher.PollNow(req.NamespacedName) // Watcher is a *watcher.ExternalWatcher
+```
+
+`LastDrift` is correct about 2 seconds later.
+
+Know these facts:
+
+- **Set `ObservedGeneration` only after the change is complete**, and only in the reconciler. If you write it in `UpdateResourceStatus`, the watcher compares too early.
+- `ObservedGeneration` does not show a slow fix of drift, because the spec did not change. Use the external state or your own status field for that.
+- If the change never ends, the watcher never reports drift. To see this, turn on metrics with `watcher.WithMetrics("database")`. Then check `kube_external_watcher_poll_total{result="in_progress"}`.
+- With `ErrInProgress` from `GetDesiredState`, the watcher also does not report a missing resource. Do you need that report? Return `nil, nil`.
+- `LastDrift` keeps its value during the change.
+
 ### Optional: poll soon after a change or a webhook
 
 Call `PollNow(key)` in two cases:
@@ -176,6 +222,7 @@ Know these facts:
 
 - **Do not call it in each reconcile.** Each call makes the next calls slower, up to 30 seconds.
 - Does your API show the old state for some seconds after a change? Then the poll reports drift that you already fixed. Call `PollNow` later: `time.AfterFunc(20*time.Second, func() { r.Watcher.PollNow(key) })`.
+- Your own changes can also cause webhooks. Return `ErrInProgress` until a change is complete.
 - Usually only the leader polls. If a webhook reaches a different replica, the call does nothing. The next regular poll finds the change.
 - The library does not limit the calls to your API. 1000 resources with a call at the same moment give 1000 polls within 1 second. Use a rate limit in your API client.
 
@@ -420,6 +467,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 - The poll compares the new spec with the external resource. They are different until your reconciler applies the change.
 - Each poll in that time adds a reconcile. This is safe.
+- To prevent this, return `ErrInProgress`. See [No drift while a change is in progress](#optional-no-drift-while-a-change-is-in-progress).
 - Do not use drift as proof that a person changed the external resource.
 
 **3. With `EnableWarmup`, standby replicas also poll.**
@@ -535,7 +583,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 Notes:
 
-- `LastDrift` gives the last drift that a poll found. It does not tell you what started this reconcile. After you fix drift, it stays set until a poll compares the states again. A poll with an error does not do that. A CR update in that time also sees it.
+- `LastDrift` gives the last drift that a poll found. It does not tell you what started this reconcile. After you fix drift, it stays set until a poll compares the states again. A poll with `ErrInProgress` or another error does not do that. A CR update in that time also sees it.
 - So one drift can cause more than one Event. If the text is the same, Kubernetes keeps one Event and increases its count.
 - `DriftInfo.Diff` is produced by the configured `StateComparator.Diff`. The default `DeepEqualComparator` uses `cmp.Diff` with the same `cmp.Options` it uses for `HasDrifted`, so the diff respects any `IgnoreFields`/`SortSlices` you pass in.
 - The watcher clears the entry on the next poll that finds the resource, if the states match again or `GetDesiredState` returns `nil, nil`.
@@ -573,5 +621,5 @@ Notes:
   - A poll finds the resource, and `GetDesiredState` returns `nil, nil`.
   - The `ResourceKey` changes.
   - The resource is unregistered, by you or by auto-register.
-- A poll that ends with an error does not clear it.
+- A poll that ends with `ErrInProgress` or another error does not clear it.
 - After you create the resource again, `LastDrift` can still show `NotFound` until the next poll. Check your own status before you create it one more time.
