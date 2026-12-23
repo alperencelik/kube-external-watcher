@@ -132,6 +132,50 @@ type DatabaseState struct {
 }
 ```
 
+### Optional: update the CR status on each poll
+
+Use this when you want live external data in `.status`, for example the power state or an IP address.
+
+**Do both steps. If you skip step 2, each poll can start a reconcile without drift.**
+
+**Step 1.** Add `UpdateResourceStatus` to your fetcher. The watcher calls it after each successful fetch.
+
+```go
+func (f *DatabaseFetcher) UpdateResourceStatus(ctx context.Context, key types.NamespacedName, raw any) error {
+    var db myv1.Database
+    if err := f.Client.Get(ctx, key, &db); err != nil {
+        return err
+    }
+    patch := client.MergeFrom(db.DeepCopy())
+    db.Status.State = raw.(*CloudDatabaseInstance).State
+    return f.Client.Status().Patch(ctx, &db, patch)
+}
+```
+
+This method writes to the cluster. Change the type of `Client` in the fetcher from `client.Reader` to `client.Client`.
+
+**Step 2.** Tell your controller to ignore status-only updates.
+
+```go
+ctrl.NewControllerManagedBy(mgr).
+    For(&myv1.Database{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+    WatchesRawSource(ew).
+    Complete(&DatabaseReconciler{Client: mgr.GetClient()})
+```
+
+Why step 2 is necessary:
+
+1. A poll writes a new value to `.status`.
+2. Kubernetes sends an update event for the CR.
+3. `For()` starts a reconcile for that event.
+
+Know these facts:
+
+- Drift still starts a reconcile. `WatchesRawSource` does not use predicates.
+- The CRD must have the status subresource (`+kubebuilder:subresource:status`). Without it, a status write also changes the generation.
+- `GenerationChangedPredicate` also ignores label and annotation changes. If your reconciler needs them, combine predicates with `predicate.Or`.
+- Do not write a value that changes on each poll, such as uptime, unless you need it. Each change is a write to the Kubernetes API.
+
 ## 3. Wire everything together
 
 ### Option A: Auto-register (recommended)

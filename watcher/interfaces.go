@@ -67,6 +67,12 @@ type ResourceStateFetcher interface {
 // of whether drift was detected — useful for syncing external state
 // (e.g., uptime, IP addresses, power state) into the Kubernetes resource's
 // .status on every poll.
+//
+// Each status write that changes the CR is also an update event. A plain
+// For(&MyCR{}) then reconciles on every poll, even without drift. To prevent
+// this, add a predicate that ignores status-only updates, such as
+// predicate.GenerationChangedPredicate. Drift reconciles still arrive,
+// because WatchesRawSource does not use predicates.
 type ResourceStatusUpdater interface {
 	UpdateResourceStatus(ctx context.Context, key types.NamespacedName, externalState any) error
 }
