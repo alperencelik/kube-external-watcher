@@ -617,7 +617,7 @@
           "refId": "Polls"
         },
         {
-          "expr": "sum by (namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\", result=~\"error|panic\"}[15m])) / sum by (namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[15m]))",
+          "expr": "max by (namespace, name) (sum without (result) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\", result=~\"error|panic\"}[15m])) / sum without (result) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[15m])))",
           "format": "table",
           "instant": true,
           "legendFormat": "",

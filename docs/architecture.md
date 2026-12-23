@@ -109,7 +109,7 @@ Example with a poll interval of 30 seconds:
 | 2 minutes | 1 minute 15 seconds to 2.5 minutes |
 | 10 minutes or more | 5 to 10 minutes |
 
-With `WithPollJitter(0)`, the wait is not random. It is always the longest wait. If the calls fail at once, that is 30 seconds, then 1, 2, 4, 8, 10 and 10 minutes.
+With `WithPollJitter(0)`, the wait is not random. It is always the longest wait. If each call fails immediately, that is 30 seconds, then 1, 2, 4, 8, 10 and 10 minutes.
 
 **What is a failed poll?**
 
@@ -139,15 +139,19 @@ Alert for one resource: the range must be longer than the longest wait. Use 15 m
 increase(kube_external_watcher_poll_total{result=~"error|panic"}[15m]) > 0
 ```
 
-Alert for many resources: do not divide all errors by all polls. That value gets small if only some resources fail. Count the resources where most polls fail:
+Alert for many resources: do not divide all errors by all polls. That value gets small if only some resources fail. Count the resources that fail:
 
 ```promql
 count(
-  sum by (namespace, name) (increase(kube_external_watcher_poll_total{result=~"error|panic"}[15m]))
-  / sum by (namespace, name) (increase(kube_external_watcher_poll_total[15m]))
-  > 0.5
-)
+  sum without (result) (increase(kube_external_watcher_poll_total{result=~"error|panic"}[15m]))
+  / sum without (result) (increase(kube_external_watcher_poll_total[15m]))
+  > 0.2
+) > 10
 ```
+
+- Change 10 to the number of failing resources that you accept.
+- With a poll interval of 30 seconds, the alert starts about 7 minutes after the start of an outage. One random error does not count.
+- With a poll interval of some minutes, one random error can count. Then use a longer range, for example `[1h]`.
 
 ### Limit for polls at the same time
 
@@ -157,7 +161,7 @@ count(
 
 1. Calculate `resources * seconds for one poll / poll interval in seconds`. Example: `1000 * 0.5 / 30 = 17`.
 2. Use twice that value, but at least 2: `WithMaxConcurrentPolls(34)`.
-3. Also set a short timeout, for example `WithPollTimeout(10*time.Second)`. A call that hangs keeps its place until then. The default is 1 minute. The timeout must be longer than your slowest poll and your slowest readiness check.
+3. Also set a short timeout, for example `WithPollTimeout(10*time.Second)`. A call that hangs keeps its place until then. The default is 1 minute. The timeout must be longer than your slowest poll and your slowest readiness check. With a long timeout, failing resources can wait longer than 15 minutes for a place. Then the [alerts](#backoff-after-failed-polls) go on and off.
 
 **Do not use `WithPollTimeout(0)` with a limit.** If `n` calls hang, all polls stop.
 
