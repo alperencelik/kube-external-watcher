@@ -805,7 +805,7 @@ type compositeKey struct {
 }
 
 func TestResourceWatcher_NotFoundWithStaleKeySwitchesKey(t *testing.T) {
-	fetcher := &testFetcher{resourceErr: ErrExternalResourceNotFound}
+	fetcher := &testFetcher{resourceErr: ErrExternalResourceNotFound, ready: true}
 	fetcher.setDesiredState("state")
 
 	key := types.NamespacedName{Namespace: "default", Name: "repointed"}

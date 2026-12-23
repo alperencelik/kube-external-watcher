@@ -152,6 +152,10 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 				return
 			}
 			key := types.NamespacedName{Name: cNew.GetName(), Namespace: cNew.GetNamespace()}
+			// A pending retry can be about to register the resource from an
+			// older check. Cancel it first, so that it can't do that after
+			// this update unregisters the resource.
+			w.cancelReadinessRetry(key)
 			defer recoverPanic(w.logger.WithValues("resource", key.String()), panicMsg, func() {
 				w.startReadinessRetry(ctx, key)
 			})
@@ -167,7 +171,6 @@ func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
 				w.startReadinessRetry(ctx, key)
 				return
 			}
-			w.cancelReadinessRetry(key)
 			config := w.autoRegister.extractor(cNew)
 			w.doRegister(key, config)
 			w.logger.V(2).Info("auto-register updated resource config", "resource", key.String())
@@ -249,7 +252,10 @@ func (w *ExternalWatcher) startReadinessRetry(ctx context.Context, key types.Nam
 			}
 
 			attempts++
-			if w.attemptReadinessRetry(retryCtx, retryLogger, key) {
+			// A deleted CR never becomes ready. Its Delete event cancels the
+			// retry, but not one that a poll started after that event.
+			_, err := w.cachedObject(retryCtx, key)
+			if apierrors.IsNotFound(err) || w.attemptReadinessRetry(retryCtx, retryLogger, key) {
 				w.logger.V(1).Info("auto-register: readiness retry finished",
 					"resource", key.String(), "attempts", attempts)
 				return
@@ -294,8 +300,8 @@ func (w *ExternalWatcher) attemptReadinessRetry(ctx context.Context, logger logr
 // when the cache read fails, so the caller keeps retrying.
 func (w *ExternalWatcher) completeReadinessRetry(ctx context.Context, key types.NamespacedName) (bool, error) {
 	ar := w.autoRegister
-	obj := ar.obj.DeepCopyObject().(client.Object)
-	if err := ar.cache.Get(ctx, key, obj); err != nil {
+	obj, err := w.cachedObject(ctx, key)
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
@@ -318,12 +324,31 @@ func (w *ExternalWatcher) completeReadinessRetry(ctx context.Context, key types.
 // latestResourceKey returns the external resource ID from the latest
 // cached object for key.
 func (w *ExternalWatcher) latestResourceKey(ctx context.Context, key types.NamespacedName) (any, error) {
-	ar := w.autoRegister
-	obj := ar.obj.DeepCopyObject().(client.Object)
-	if err := ar.cache.Get(ctx, key, obj); err != nil {
+	obj, err := w.cachedObject(ctx, key)
+	if err != nil {
 		return nil, err
 	}
-	return ar.extractor(obj).ResourceKey, nil
+	return w.autoRegister.extractor(obj).ResourceKey, nil
+}
+
+// cachedObject returns the latest cached object for key.
+func (w *ExternalWatcher) cachedObject(ctx context.Context, key types.NamespacedName) (client.Object, error) {
+	obj := w.autoRegister.obj.DeepCopyObject().(client.Object)
+	return obj, w.autoRegister.cache.Get(ctx, key, obj)
+}
+
+// unregisterUntilReady stops rw and starts a readiness retry in its place. It
+// does nothing if rw was already unregistered or replaced.
+func (w *ExternalWatcher) unregisterUntilReady(rw *resourceWatcher) {
+	w.mu.RLock()
+	current := w.watchers[rw.key] == rw
+	ctx := w.ctx // not the context of rw, which ends here
+	w.mu.RUnlock()
+	if !current {
+		return
+	}
+	w.doUnregister(rw.key)
+	w.startReadinessRetry(ctx, rw.key)
 }
 
 // cancelReadinessRetry cancels the retry goroutine for the given key
