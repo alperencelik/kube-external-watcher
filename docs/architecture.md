@@ -54,14 +54,37 @@ One goroutine per registered resource:
 3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit. The same limit and log apply to `IsResourceReadyToWatch` in auto-register.
 4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues.
 5. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A fetcher that never returns the sentinel behaves as before.
+6. `ErrInProgress` from `GetDesiredState`, `FetchExternalResource` or `TransformExternalState` means that a wanted change is not complete. The poll compares nothing, reports no drift, logs no error and keeps `LastDrift`. Only an old `DriftReasonNotFound` goes away, if the poll finds the resource again. It counts as `in_progress` in the metric `kube_external_watcher_poll_total`. If `GetDesiredState` returns it, the poll still fetches the resource and runs `UpdateResourceStatus`. It does not report a missing resource, because the change can be a replacement.
+7. `PollNow(key)` starts one more poll 1 to 2 seconds later. See [PollNow](#pollnow).
 
-For auto-registered resources, the poll first re-reads the CR from the cache and re-runs the extractor. If the `ResourceKey` has changed, for example because an `EventFilter` dropped the update carrying a new ID, the watcher switches to the new key and reports nothing. If the CR is also no longer ready, for example because the ID is empty until the resource is provisioned again, the watcher unregisters the resource. It registers the resource again when `IsResourceReadyToWatch` returns true. If that read fails, it skips reporting and tries again on the next poll. This only protects against false removals: if the old ID still exists, the fetch succeeds and the watcher keeps polling it, so filters must still pass `ResourceKey` changes. In manual mode, the reconciler keeps the key current through `Register`.
+Before a poll reports a missing resource (item 5), it re-reads the CR of an auto-registered resource from the cache and re-runs the extractor. If the `ResourceKey` has changed, for example because an `EventFilter` dropped the update carrying a new ID, the watcher switches to the new key and reports nothing. If the CR is also no longer ready, for example because the ID is empty until the resource is provisioned again, the watcher unregisters the resource. It registers the resource again when `IsResourceReadyToWatch` returns true. If that read fails, it skips reporting and tries again on the next poll. This only protects against false removals: if the old ID still exists, the fetch succeeds and the watcher keeps polling it, so filters must still pass `ResourceKey` changes. In manual mode, the reconciler keeps the key current through `Register`.
 
 The `ResourceKey` can change while a poll runs. The watcher then discards the result of that poll. This rule applies to both modes. The next poll uses the new key.
 
 The `PollInterval` can also change at any time. The new value applies immediately, and not after the old interval ends.
 
 `LastDrift` never reports drift about a previous `ResourceKey`. A key change clears the recorded drift.
+
+### PollNow
+
+`ExternalWatcher.PollNow(key)` asks for a poll before the interval ends. It is not in the `WatcherManager` interface.
+
+**When the poll starts:**
+
+- 1 to 2 seconds after the call. The informer cache needs a moment to show your last status write.
+- The random part spreads the polls if many resources get a call at the same time. With `WithPollJitter(0)`, the wait is exactly 1 second.
+- Calls at the same moment share one or two polls. A call during a poll causes one more poll.
+- The poll restarts the poll interval.
+
+**What happens in a loop:**
+
+A poll can start a reconcile that calls `PollNow` again. The cause can be drift that you cannot fix, or a status write on each poll. So the time between these polls doubles: 2, 4, 8, 16, 30 seconds. After 30 seconds without such a poll, the next call is fast again.
+
+**When a call does nothing:**
+
+- The resource is not registered, or auto-register still waits for `IsResourceReadyToWatch`.
+- This replica does not poll. Without `EnableWarmup`, only the leader polls.
+- The first poll of the resource did not start yet. That poll comes soon and keeps its random delay. It can still read the old status. Then the next regular poll does the comparison. With `WithPollJitter(0)`, one more poll can follow the first one.
 
 ### Event Bridge
 

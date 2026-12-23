@@ -299,6 +299,37 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 	return ok
 }
 
+// PollNow polls the given resource 1 to 2 seconds after the call, and not only
+// after its poll interval. Call it when your reconciler completed a change, so
+// that LastDrift is correct soon, or when the external system reports a change,
+// for example with a webhook.
+//
+// The wait gives the informer cache time to show a status write that you did
+// before the call. The poll of a call never starts less than 1 second after it.
+// Calls at the same moment share one or two polls.
+//
+// If the calls continue, the time between their polls doubles, up to 30
+// seconds. After 30 seconds without such a poll, the next call is fast again.
+// So a reconciler that calls PollNow for drift that it can't fix does not flood
+// the external API.
+//
+// It does nothing if the resource is not registered. This is also the case
+// while auto-register waits for IsResourceReadyToWatch, and on a replica that
+// does not poll because it is not the leader. It also does nothing before the
+// first poll of a resource. That poll comes soon, but it can still read the old
+// status, and then the next regular poll does the comparison. PollNow never
+// blocks. Goroutine-safe.
+func (w *ExternalWatcher) PollNow(key types.NamespacedName) {
+	w.mu.RLock()
+	rw, ok := w.watchers[key]
+	w.mu.RUnlock()
+	if !ok {
+		w.logger.V(1).Info("PollNow ignored, the resource is not registered", "resource", key.String())
+		return
+	}
+	rw.requestPoll()
+}
+
 // LastDrift returns the most recently observed drift for the given
 // resource, if any. It is intended to be called from a reconciler. The
 // returned DriftInfo carries the timestamp and the diff text from the
@@ -310,6 +341,8 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 // drift, even if it is already fixed. It also clears the entry when a poll
 // finds the resource but GetDesiredState returned nil, nil, and when the
 // ResourceKey changes, because the drift was about the previous external
+// resource. A poll that ends with ErrInProgress or another error keeps the
+// entry. But ErrInProgress clears a DriftReasonNotFound if the poll found the
 // resource. Goroutine-safe.
 func (w *ExternalWatcher) LastDrift(key types.NamespacedName) (DriftInfo, bool) {
 	w.mu.RLock()

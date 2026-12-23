@@ -68,6 +68,9 @@ type resourceWatcher struct {
 	// intervalChanged wakes up run after pollInterval changed.
 	intervalChanged chan struct{}
 
+	// pollRequested wakes up run after a PollNow call.
+	pollRequested chan struct{}
+
 	// jitter is the poll jitter factor. Each sleep is stretched by a
 	// random amount in [0, jitter*interval).
 	jitter float64
@@ -94,6 +97,7 @@ func newResourceWatcher(
 ) *resourceWatcher {
 	return &resourceWatcher{
 		intervalChanged: make(chan struct{}, 1),
+		pollRequested:   make(chan struct{}, 1),
 		key:             key,
 		resourceKey:     resourceKey,
 		pollInterval:    pollInterval,
@@ -192,22 +196,50 @@ func (rw *resourceWatcher) clearLastDrift() {
 	rw.lastDrift = nil
 }
 
+// requestPoll asks run for one more poll. It never blocks.
+func (rw *resourceWatcher) requestPoll() {
+	select {
+	case rw.pollRequested <- struct{}{}:
+	default: // run did not see the last call yet, and one poll serves both
+	}
+}
+
 func (rw *resourceWatcher) run(ctx context.Context) {
-	delay := rw.initialDelay()
+	next := time.Now().Add(rw.initialDelay()) // the next regular poll
 	var lastPoll time.Time
-	for {
+	var extra pollNowSchedule
+	// A poll for PollNow can already be due when a slow poll ends. Without this
+	// check, select could start it although the watcher was stopped.
+	for ctx.Err() == nil {
+		wakeUp, pollRequested := next, rw.pollRequested
+		if !extra.due.IsZero() {
+			// Later calls stay in the channel until the poll for this one is
+			// done, because that poll can be too early for them.
+			pollRequested = nil
+			if extra.due.Before(next) {
+				wakeUp = extra.due
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		// time.After instead of ticker for dynamic intervals
-		case <-time.After(delay):
+		case <-time.After(time.Until(wakeUp)):
+			start := time.Now()
 			rw.poll(ctx)
 			lastPoll = time.Now()
-			delay = rw.nextDelay()
+			next = lastPoll.Add(rw.nextDelay())
+			extra.polled(start)
 		case <-rw.intervalChanged:
 			// Wait for the rest of the new interval. If the poll is already
 			// due, still spread it: many CRs can change at the same time.
-			delay = max(rw.nextDelay()-time.Since(lastPoll), rw.initialDelay())
+			next = time.Now().Add(max(rw.nextDelay()-time.Since(lastPoll), rw.initialDelay()))
+		case <-pollRequested:
+			// After a restart, each reconcile can call PollNow. That must not
+			// undo the spread of the first polls, and not double them.
+			if !lastPoll.IsZero() {
+				extra.request(rw.jitter > 0)
+			}
 		}
 	}
 }
@@ -273,7 +305,8 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	defer cancel()
 
 	desired, err := rw.fetcher.GetDesiredState(ctx, rw.key)
-	if err != nil {
+	inProgress := errors.Is(err, ErrInProgress)
+	if err != nil && !inProgress {
 		rw.logger.Error(err, "failed to fetch desired state")
 		rw.metrics.incPollTotal(ns, name, "error")
 		return
@@ -289,7 +322,14 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		if errors.Is(err, ErrExternalResourceNotFound) {
+		notFound := errors.Is(err, ErrExternalResourceNotFound)
+		// The change can be the replacement of the resource, so a missing one
+		// is not drift. If it is really gone, a poll after the change finds it.
+		if errors.Is(err, ErrInProgress) || inProgress && notFound {
+			rw.skipInProgress(!notFound)
+			return
+		}
+		if notFound {
 			rw.handleNotFound(ctx, polledKey, keyGen)
 			return
 		}
@@ -301,6 +341,10 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 
 	rw.updateStatus(ctx, rawExternal)
 
+	if inProgress {
+		rw.skipInProgress(true)
+		return
+	}
 	if desired == nil {
 		// Nothing to compare: the fetcher skips drift detection for this one.
 		rw.clearLastDrift()
@@ -309,6 +353,10 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	}
 
 	actual, err := rw.fetcher.TransformExternalState(rawExternal)
+	if errors.Is(err, ErrInProgress) {
+		rw.skipInProgress(true)
+		return
+	}
 	if err != nil {
 		rw.logger.Error(err, "failed to transform external state")
 		rw.metrics.incPollTotal(ns, name, "error")
@@ -336,6 +384,18 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	}
 
 	rw.metrics.incPollTotal(ns, name, "success")
+}
+
+// skipInProgress ends a poll that found a change in progress. LastDrift stays,
+// because the poll compared nothing. The exception is an old not-found, if the
+// poll found the resource (exists): a reconciler that still sees it can create
+// the resource a second time.
+func (rw *resourceWatcher) skipInProgress(exists bool) {
+	if d, ok := rw.getLastDrift(); ok && exists && d.Reason == DriftReasonNotFound {
+		rw.clearLastDrift() // only this goroutine records drift, so it is still d
+	}
+	rw.logger.V(1).Info("a change is in progress, skipping the comparison")
+	rw.metrics.incPollTotal(rw.key.Namespace, rw.key.Name, "in_progress")
 }
 
 // isCurrent reports whether a poll that read the key at keyGen can still use
