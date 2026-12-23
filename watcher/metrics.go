@@ -140,3 +140,16 @@ func (m *metricsCollector) resetRegisteredResources() {
 	}
 	m.vecs.registeredResources.WithLabelValues(m.controller).Set(0)
 }
+
+// deleteResource removes all series of one resource.
+func (m *metricsCollector) deleteResource(namespace, name string) {
+	if m == nil {
+		return
+	}
+	m.vecs.fetchExternalDuration.DeleteLabelValues(m.controller, namespace, name)
+	m.vecs.fetchExternalErrors.DeleteLabelValues(m.controller, namespace, name)
+	m.vecs.driftDetectedTotal.DeleteLabelValues(m.controller, namespace, name)
+	m.vecs.pollTotal.DeletePartialMatch(prometheus.Labels{
+		"controller": m.controller, "namespace": namespace, "name": name,
+	})
+}

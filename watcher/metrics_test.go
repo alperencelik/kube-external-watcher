@@ -247,3 +247,62 @@ func TestMetrics_RegisteredResourcesGauge(t *testing.T) {
 		t.Errorf("expected registered_resources=0, got %v", v)
 	}
 }
+
+// Series of removed resources must go away, or they pile up until a restart.
+// A poll in flight during Unregister must not bring them back.
+func TestMetrics_SeriesRemovedAfterUnregister(t *testing.T) {
+	inFetch, release := make(chan struct{}), make(chan struct{})
+	fetcher := &testFetcher{}
+	fetcher.setDesiredState("desired")
+	fetcher.fetchFn = func(objKey any) (any, error) {
+		if objKey == "gone" {
+			close(inFetch)
+			<-release
+		}
+		return "different", nil
+	}
+	m, reg := newTestMetrics(t)
+	w := NewExternalWatcher(fetcher, WithDefaultPollInterval(time.Hour), WithPollJitter(0))
+	w.metrics = m
+	q := newTestRequestQueue()
+	defer q.ShutDown()
+	if err := w.Start(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	gone := types.NamespacedName{Namespace: "default", Name: "gone"}
+	kept := types.NamespacedName{Namespace: "default", Name: "kept"}
+	w.Register(gone, ResourceConfig{ResourceKey: "gone"})
+	w.Register(kept, ResourceConfig{ResourceKey: "kept"})
+	<-inFetch
+	if _, ok := popRequest(q, 2*time.Second); !ok {
+		t.Fatal("expected drift on the kept resource")
+	}
+
+	w.Unregister(gone)
+	time.Sleep(20 * time.Millisecond) // the poll must outlive Unregister
+	close(release)
+
+	series := func(name string) (n int) {
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range families {
+			for _, metric := range f.GetMetric() {
+				for _, l := range metric.GetLabel() {
+					if l.GetName() == "name" && l.GetValue() == name {
+						n++
+					}
+				}
+			}
+		}
+		return n
+	}
+	time.Sleep(50 * time.Millisecond) // let the poll in flight finish
+	if got := series("gone"); got != 0 {
+		t.Errorf("%d series left for the unregistered resource, want 0", got)
+	}
+	if got := series("kept"); got == 0 {
+		t.Error("expected the series of the other resource to stay")
+	}
+}

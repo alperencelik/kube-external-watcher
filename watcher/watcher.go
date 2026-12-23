@@ -184,6 +184,7 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 
 	w.watchers[key] = rw
 	w.metrics.incRegisteredResources()
+	rw.onExit = func() { w.dropMetrics(key) }
 
 	if w.started {
 		rw.start(w.ctx, w.queue)
@@ -198,8 +199,13 @@ func (w *ExternalWatcher) doRegister(key types.NamespacedName, config ResourceCo
 // When WithAutoRegister is enabled, the resource is unregistered immediately
 // but may be re-registered automatically on the next informer event if the
 // resource still exists and is ready. This allows controllers to temporarily
-// stop watching during operations like deletion or terminal errors.
+// stop watching during operations like deletion or terminal errors. A status
+// write by the controller is also an informer event. Use an EventFilter to
+// ignore status-only updates, or that write registers the resource again.
 func (w *ExternalWatcher) Unregister(key types.NamespacedName) {
+	if w.autoRegister != nil {
+		w.cancelReadinessRetry(key)
+	}
 	w.doUnregister(key)
 }
 
@@ -212,6 +218,17 @@ func (w *ExternalWatcher) doUnregister(key types.NamespacedName) {
 		delete(w.watchers, key)
 		w.metrics.decRegisteredResources()
 		w.logger.V(1).Info("unregistered resource watcher", "resource", key.String())
+	}
+}
+
+// dropMetrics removes the metric series of a resource that is not watched any
+// more. The goroutine of the resource calls it last, so that a poll in flight
+// can't create the series again.
+func (w *ExternalWatcher) dropMetrics(key types.NamespacedName) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if _, ok := w.watchers[key]; !ok {
+		w.metrics.deleteResource(key.Namespace, key.Name)
 	}
 }
 

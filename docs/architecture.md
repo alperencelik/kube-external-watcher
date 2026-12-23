@@ -31,6 +31,8 @@ If users want to automatically register/unregister resources with the help of `i
 - **Add/Update events**: Calls `fetcher.IsResourceReadyToWatch(ctx, key)` first. If false, the resource is skipped (or unregistered if previously registered). If true, calls `extractorFn(obj)` to get a `ResourceConfig` and registers the resource.
 - **Delete events**: Calls `Unregister(key)`. Handles `DeletedFinalStateUnknown` tombstones.
 
+`Unregister` also cancels a pending readiness retry. After it returns, a poll that still runs cannot start a reconcile. The metrics of the resource are removed when that poll ends.
+
 The informer event handler is set up in `Start()` via `cache.GetInformer()`. This runs after the manager starts the cache, so the informer is synced.
 
 ### resourceWatcher (watcher/resource_watcher.go)

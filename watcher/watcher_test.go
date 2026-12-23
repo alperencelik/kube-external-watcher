@@ -146,6 +146,36 @@ func TestExternalWatcher_Unregister(t *testing.T) {
 	}
 }
 
+// A slow poll can still run when the reconciler unregisters the resource.
+func TestExternalWatcher_UnregisterDiscardsPollInFlight(t *testing.T) {
+	fetcher := mock.NewFakeResourceStateFetcher()
+	key := types.NamespacedName{Namespace: "default", Name: "in-flight"}
+	fetcher.SetDesiredState(key, "desired")
+	inPoll, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	fetcher.SetTransformFn(func(any) (any, error) {
+		defer close(done)
+		close(inPoll)
+		<-release
+		return "different", nil
+	})
+	ew := watcher.NewExternalWatcher(fetcher, watcher.WithDefaultPollInterval(time.Hour), watcher.WithPollJitter(0))
+	q := newTestQueue()
+	defer q.ShutDown()
+	if err := ew.Start(t.Context(), q); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	ew.Register(key, watcher.ResourceConfig{ResourceKey: "rk"})
+	<-inPoll
+
+	ew.Unregister(key)
+	close(release)
+	<-done
+
+	if reqs := drainRequests(q, 50*time.Millisecond); len(reqs) != 0 {
+		t.Errorf("expected no reconcile after Unregister, got %d", len(reqs))
+	}
+}
+
 func TestExternalWatcher_UnregisterUnknownKey(t *testing.T) {
 	fetcher := mock.NewFakeResourceStateFetcher()
 	ew := watcher.NewExternalWatcher(fetcher)
