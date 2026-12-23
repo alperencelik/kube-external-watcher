@@ -80,10 +80,10 @@ func NewExternalWatcher(fetcher ResourceStateFetcher, opts ...Option) *ExternalW
 }
 
 // Start implements source.Source. Called by controller-runtime when the
-// owning controller starts. Start is non-blocking: it sets up the auto-
-// register informer (if configured), spawns pre-registered resource
-// watchers, and returns. Drift events are enqueued onto queue as
-// reconcile.Requests.
+// owning controller starts. It sets up the auto-register informer (if
+// configured), spawns pre-registered resource watchers, and returns. With
+// auto-register it waits for the informer, and for the CRD if that is not
+// installed yet. Drift events are enqueued onto queue as reconcile.Requests.
 func (w *ExternalWatcher) Start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
 	// Make sure users can call start only once
 	w.mu.Lock()

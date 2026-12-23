@@ -13,7 +13,7 @@ Currently there is only watcher/ package, which contains all core logic. The mai
 ### ExternalWatcher (watcher/watcher.go)
 
 The central orchestrator. Implements:
-- `source.Source` — `Start(ctx, queue) error`. Non-blocking; controller-runtime calls this when the owning controller starts.
+- `source.Source` — `Start(ctx, queue) error`. controller-runtime calls this when the owning controller starts.
 - `WatcherManager` — register/unregister resources at any time.
 
 Lifecycle:
@@ -33,7 +33,7 @@ If users want to automatically register/unregister resources with the help of `i
 
 `Unregister` also cancels a pending readiness retry. After it returns, a poll that still runs cannot start a reconcile. The metrics of the resource stay for 15 minutes after its last poll, so that Prometheus can read the last values. If you register the resource again in that time, its counters continue.
 
-The informer event handler is set up in `Start()` via `cache.GetInformer()`. This runs after the manager starts the cache, so the informer is synced.
+The informer event handler is set up in `Start()` via `cache.GetInformer()`. This runs after the manager starts the cache, so the informer is synced. If the CRD is not installed yet, `Start()` tries again every 10 seconds. The controller fails if this takes longer than its `CacheSyncTimeout` (default: 2 minutes). Its own `For()` watch works the same way.
 
 ### resourceWatcher (watcher/resource_watcher.go)
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -101,10 +102,30 @@ type readinessRetry struct {
 	cancel context.CancelFunc
 }
 
+// crdRetryInterval is how often to look again for a missing CRD.
+// controller-runtime uses the same value for its own watches.
+const crdRetryInterval = 10 * time.Second
+
+// waitForInformer returns the informer for the auto-register type. If the CRD
+// is not installed yet, it tries again, like the watches of controller-runtime
+// do. The controller gives up after its CacheSyncTimeout.
+func (w *ExternalWatcher) waitForInformer(ctx context.Context) (informer cache.Informer, err error) {
+	err = wait.PollUntilContextCancel(ctx, crdRetryInterval, true, func(ctx context.Context) (bool, error) {
+		var err error
+		informer, err = w.autoRegister.cache.GetInformer(ctx, w.autoRegister.obj)
+		if meta.IsNoMatchError(err) {
+			w.logger.Error(err, "auto-register: the CRD is not installed, trying again", "retryIn", crdRetryInterval.String())
+			return false, nil
+		}
+		return err == nil, err
+	})
+	return informer, err
+}
+
 // setupAutoRegister hooks into the cache informer for the configured
 // object type and registers/unregisters resources automatically.
 func setupAutoRegister(ctx context.Context, w *ExternalWatcher) error {
-	informer, err := w.autoRegister.cache.GetInformer(ctx, w.autoRegister.obj)
+	informer, err := w.waitForInformer(ctx)
 	if err != nil {
 		return fmt.Errorf("auto-register: failed to get informer: %w", err)
 	}

@@ -3,15 +3,19 @@ package watcher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -370,6 +374,61 @@ func TestAutoRegister_DeleteTombstoneHandled(t *testing.T) {
 	if w.IsRegistered(key) {
 		t.Error("expected resource to be unregistered after tombstone Delete")
 	}
+}
+
+// lateCRDCache reports a missing CRD for the first calls.
+type lateCRDCache struct {
+	*fakeCache
+	missing int
+}
+
+func (c *lateCRDCache) GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error) {
+	if c.missing > 0 {
+		c.missing--
+		return nil, fmt.Errorf("get informer: %w", &meta.NoKindMatchError{GroupKind: schema.GroupKind{Kind: "Widget"}})
+	}
+	return c.fakeCache.GetInformer(ctx, obj, opts...)
+}
+
+// An operator can start before its CRDs are installed. The watches of
+// controller-runtime wait for the CRD, so auto-register must not fail first.
+func TestAutoRegister_StartWaitsForMissingCRD(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fi := &fakeInformer{}
+		w := NewExternalWatcher(&testFetcher{ready: true},
+			WithAutoRegister(&lateCRDCache{&fakeCache{informer: fi}, 2}, &corev1.ConfigMap{},
+				func(client.Object) ResourceConfig { return ResourceConfig{ResourceKey: "rk"} }))
+		q := newTestRequestQueue()
+		defer q.ShutDown()
+
+		start := time.Now()
+		if err := w.Start(t.Context(), q); err != nil {
+			t.Fatalf("expected Start to wait for the CRD, got: %v", err)
+		}
+		if got := time.Since(start); got != 2*crdRetryInterval {
+			t.Errorf("Start took %v, want %v", got, 2*crdRetryInterval)
+		}
+		fi.handler.OnAdd(newTestObj("a"), false)
+		if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "a"}) {
+			t.Error("expected auto-register to work after the CRD is installed")
+		}
+	})
+}
+
+// The controller cancels the context when it gives up or shuts down.
+func TestAutoRegister_StartStopsWaitingWhenCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := NewExternalWatcher(&testFetcher{},
+			WithAutoRegister(&lateCRDCache{&fakeCache{informer: &fakeInformer{}}, 1000}, &corev1.ConfigMap{},
+				func(client.Object) ResourceConfig { return ResourceConfig{} }))
+		q := newTestRequestQueue()
+		defer q.ShutDown()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := w.Start(ctx, q); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Start returned %v, want the context error", err)
+		}
+	})
 }
 
 func TestAutoRegister_GetInformerError(t *testing.T) {
