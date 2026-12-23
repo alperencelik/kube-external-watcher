@@ -375,6 +375,50 @@ func TestResourceWatcher_InitialDelaySpreadsFirstPolls(t *testing.T) {
 	}
 }
 
+// The poll loop must also use that delay for its first poll.
+func TestResourceWatcher_FirstPollIsDelayed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		polled := make(chan struct{}, 1)
+		fetcher := &testFetcher{fetchFn: func(any) (any, error) {
+			polled <- struct{}{}
+			return "same", nil
+		}}
+		fetcher.setDesiredState("same")
+		rw := newResourceWatcher(types.NamespacedName{Name: "x"}, "rk", time.Hour, 0.1,
+			fetcher, NewDeepEqualComparator(), logr.Discard(), nil)
+		begin := time.Now()
+		rw.start(t.Context(), nil)
+		defer rw.stop()
+		<-polled
+		if got := time.Since(begin); got <= 0 || got >= 3*time.Second {
+			t.Errorf("first poll came after %v, want a random delay between 0 and 3s", got)
+		}
+	})
+}
+
+// A reconciler can call Register at any time and often. That must not wake up
+// the poll loop without a change, and must not block while the loop is busy.
+func TestResourceWatcher_UpdateConfigSignalsIntervalChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // reports a blocked call immediately
+		rw := newResourceWatcher(types.NamespacedName{Name: "x"}, "rk", time.Hour, 0,
+			&testFetcher{}, NewDeepEqualComparator(), logr.Discard(), nil)
+		rw.updateConfig("rk", time.Hour)
+		if len(rw.intervalChanged) != 0 {
+			t.Error("expected no signal for the same interval")
+		}
+
+		// Nothing reads the signal here, like during a long poll.
+		rw.updateConfig("rk", 2*time.Hour)
+		rw.updateConfig("rk", 3*time.Hour)
+		if len(rw.intervalChanged) != 1 {
+			t.Error("expected a signal for the new interval")
+		}
+		if got := rw.currentPollInterval(); got != 3*time.Hour {
+			t.Errorf("poll interval = %v, want the last value 3h", got)
+		}
+	})
+}
+
 func TestResourceWatcher_TransformAppliedBeforeComparison(t *testing.T) {
 	type desiredState struct {
 		Engine        string
