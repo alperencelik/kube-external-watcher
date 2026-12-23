@@ -27,6 +27,7 @@ type testFetcher struct {
 	resourceErr   error
 	desiredCalls  atomic.Int64
 	resourceCalls atomic.Int64
+	readyCalls    atomic.Int64
 	ready         bool                   // controls IsResourceReadyToWatch; default false (set to true in helpers)
 	readyFn       func() bool            // optional; overrides ready when set
 	fetchFn       func(any) (any, error) // optional; overrides resourceState and resourceErr when set
@@ -64,6 +65,7 @@ func (f *testFetcher) FetchExternalResource(_ context.Context, objKey any) (any,
 }
 
 func (f *testFetcher) IsResourceReadyToWatch(_ context.Context, _ types.NamespacedName) bool {
+	f.readyCalls.Add(1)
 	f.mu.RLock()
 	ready, fn := f.ready, f.readyFn
 	f.mu.RUnlock()

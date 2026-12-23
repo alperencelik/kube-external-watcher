@@ -64,7 +64,7 @@ type ResourceStateFetcher interface {
 	// skipped (or unregistered if it was previously registered).
 	// Implementations typically fetch the CR and check whether the
 	// external resource has been provisioned (e.g. status.instanceID
-	// is non-empty).
+	// is non-empty). Several goroutines can call it at the same time.
 	IsResourceReadyToWatch(ctx context.Context, key types.NamespacedName) bool
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,8 +38,9 @@ type fakeInformer struct {
 	cache.Informer // embed interface for only AddEventHandler is implemented
 	handler        toolscache.ResourceEventHandler
 
-	mu    sync.Mutex
-	store map[types.NamespacedName]client.Object
+	mu      sync.Mutex
+	store   map[types.NamespacedName]client.Object
+	version int
 }
 
 func (f *fakeInformer) setStored(obj any, deleted bool) {
@@ -58,8 +60,17 @@ func (f *fakeInformer) setStored(obj any, deleted bool) {
 	if deleted {
 		delete(f.store, key)
 	} else {
-		f.store[key] = cObj.DeepCopyObject().(client.Object)
+		stored := cObj.DeepCopyObject().(client.Object)
+		f.version++
+		stored.SetResourceVersion(fmt.Sprint(f.version))
+		f.store[key] = stored
 	}
+}
+
+func (f *fakeInformer) storedID(key types.NamespacedName) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.store[key].(*corev1.ConfigMap).Data["id"]
 }
 
 func (f *fakeInformer) AddEventHandler(handler toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
@@ -146,6 +157,7 @@ func setupTestWatcher(t *testing.T, extractor ConfigExtractorFn) (*ExternalWatch
 				MaxInterval:     20 * time.Millisecond,
 				MaxRetries:      0,
 			},
+			checks:  make(chan struct{}, maxReadinessChecks),
 			retries: make(map[types.NamespacedName]*readinessRetry),
 		},
 	}
@@ -186,6 +198,7 @@ func setupTestWatcherWithFilter(t *testing.T, extractor ConfigExtractorFn, filte
 				MaxInterval:     20 * time.Millisecond,
 				MaxRetries:      0,
 			},
+			checks:  make(chan struct{}, maxReadinessChecks),
 			retries: make(map[types.NamespacedName]*readinessRetry),
 		},
 	}
@@ -237,6 +250,15 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// waitForFailedCheck waits until a readiness check that started after this
+// call has ended. It needs a resource that is not ready: the next check of
+// that resource starts only after the last one has ended.
+func waitForFailedCheck(t *testing.T, fetcher *testFetcher) {
+	t.Helper()
+	before := fetcher.readyCalls.Load()
+	waitFor(t, "readiness checks", func() bool { return fetcher.readyCalls.Load() >= before+2 })
+}
+
 // startTestWatcher marks the watcher as started with the given queue so
 // Register spawns goroutines that enqueue onto it.
 func startTestWatcher(t *testing.T, w *ExternalWatcher, q workqueue.TypedRateLimitingInterface[reconcile.Request]) context.CancelFunc {
@@ -283,6 +305,7 @@ func TestAutoRegister_AddEventRegistersResource(t *testing.T) {
 	fi.handler.OnAdd(obj, false)
 
 	key := types.NamespacedName{Namespace: "default", Name: "my-resource"}
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered after Add event")
 	}
@@ -309,11 +332,14 @@ func TestAutoRegister_UpdateEventUpdatesConfig(t *testing.T) {
 
 	obj := newTestObj("updatable")
 
+	key := types.NamespacedName{Namespace: "default", Name: "updatable"}
+
 	// Add then Update.
 	fi.handler.OnAdd(obj, false)
+	waitForRetryDone(t, w, key)
 	fi.handler.OnUpdate(obj, obj)
+	waitForRetryDone(t, w, key)
 
-	key := types.NamespacedName{Namespace: "default", Name: "updatable"}
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to remain registered after Update event")
 	}
@@ -338,6 +364,7 @@ func TestAutoRegister_DeleteEventUnregistersResource(t *testing.T) {
 	fi.handler.OnAdd(obj, false)
 
 	key := types.NamespacedName{Namespace: "default", Name: "to-delete"}
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered after Add")
 	}
@@ -361,6 +388,7 @@ func TestAutoRegister_DeleteTombstoneHandled(t *testing.T) {
 	fi.handler.OnAdd(obj, false)
 
 	key := types.NamespacedName{Namespace: "default", Name: "tombstone-obj"}
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered after Add")
 	}
@@ -410,6 +438,7 @@ func TestAutoRegister_StartWaitsForMissingCRD(t *testing.T) {
 			t.Errorf("Start took %v, want %v", got, 2*crdRetryInterval)
 		}
 		fi.handler.OnAdd(newTestObj("a"), false)
+		synctest.Wait()
 		if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "a"}) {
 			t.Error("expected auto-register to work after the CRD is installed")
 		}
@@ -510,6 +539,7 @@ func TestAutoRegister_NotReadySkipsRegistration(t *testing.T) {
 	fi.handler.OnAdd(obj, false)
 
 	key := types.NamespacedName{Namespace: "default", Name: "not-ready"}
+	waitForFailedCheck(t, fetcher)
 	if w.IsRegistered(key) {
 		t.Fatal("expected not-ready resource to be skipped on Add")
 	}
@@ -533,6 +563,7 @@ func TestAutoRegister_BecomesReadyOnUpdate(t *testing.T) {
 
 	// Add while not ready — should be skipped.
 	fi.handler.OnAdd(obj, false)
+	waitForFailedCheck(t, fetcher)
 	if w.IsRegistered(key) {
 		t.Fatal("expected resource to be skipped on Add when not ready")
 	}
@@ -542,6 +573,7 @@ func TestAutoRegister_BecomesReadyOnUpdate(t *testing.T) {
 	fetcher.ready = true
 	fetcher.mu.Unlock()
 	fi.handler.OnUpdate(obj, obj)
+	waitForRetryDone(t, w, key)
 
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered after Update when ready")
@@ -567,6 +599,7 @@ func TestAutoRegister_UnregistersWhenNoLongerReady(t *testing.T) {
 
 	// Add while ready — should register.
 	fi.handler.OnAdd(obj, false)
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered on Add when ready")
 	}
@@ -576,10 +609,7 @@ func TestAutoRegister_UnregistersWhenNoLongerReady(t *testing.T) {
 	fetcher.ready = false
 	fetcher.mu.Unlock()
 	fi.handler.OnUpdate(obj, obj)
-
-	if w.IsRegistered(key) {
-		t.Fatal("expected resource to be unregistered after Update when no longer ready")
-	}
+	waitFor(t, "the resource to be unregistered", func() bool { return !w.IsRegistered(key) })
 }
 
 func TestAutoRegister_FilterBlocksAddEvent(t *testing.T) {
@@ -602,13 +632,16 @@ func TestAutoRegister_FilterBlocksAddEvent(t *testing.T) {
 
 	// "blocked" should be filtered out.
 	fi.handler.OnAdd(newTestObj("blocked"), false)
-	if w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "blocked"}) {
+	blocked := types.NamespacedName{Namespace: "default", Name: "blocked"}
+	if w.IsRegistered(blocked) || isRetryPending(w, blocked) {
 		t.Fatal("expected filtered Add to be skipped")
 	}
 
 	// "allowed" should pass through.
 	fi.handler.OnAdd(newTestObj("allowed"), false)
-	if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "allowed"}) {
+	allowed := types.NamespacedName{Namespace: "default", Name: "allowed"}
+	waitForRetryDone(t, w, allowed)
+	if !w.IsRegistered(allowed) {
 		t.Fatal("expected non-filtered Add to register")
 	}
 }
@@ -637,6 +670,7 @@ func TestAutoRegister_FilterBlocksUpdateEvent(t *testing.T) {
 	fi.handler.OnAdd(obj, false)
 
 	key := types.NamespacedName{Namespace: "default", Name: "gen-test"}
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered after Add")
 	}
@@ -650,6 +684,7 @@ func TestAutoRegister_FilterBlocksUpdateEvent(t *testing.T) {
 
 	sameGen := newTestObj("gen-test")
 	fi.handler.OnUpdate(obj, sameGen)
+	waitForRetryDone(t, w, key)
 	if callCount != 0 {
 		t.Errorf("expected extractor not called for same-generation update, got %d calls", callCount)
 	}
@@ -663,6 +698,7 @@ func TestAutoRegister_FilterBlocksUpdateEvent(t *testing.T) {
 		},
 	}
 	fi.handler.OnUpdate(obj, newGen)
+	waitForRetryDone(t, w, key)
 	if callCount != 1 {
 		t.Errorf("expected extractor called once for generation-changed update, got %d", callCount)
 	}
@@ -692,6 +728,8 @@ func TestAutoRegister_FilterBlocksDeleteEvent(t *testing.T) {
 
 	keepKey := types.NamespacedName{Namespace: "default", Name: "keep-me"}
 	removeKey := types.NamespacedName{Namespace: "default", Name: "remove-me"}
+	waitForRetryDone(t, w, keepKey)
+	waitForRetryDone(t, w, removeKey)
 
 	// Delete both — only "remove-me" should actually unregister.
 	fi.handler.OnDelete(newTestObj("keep-me"))
@@ -715,7 +753,9 @@ func TestAutoRegister_NilFilterAllowsAll(t *testing.T) {
 	defer cancel()
 
 	fi.handler.OnAdd(newTestObj("no-filter"), false)
-	if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "no-filter"}) {
+	key := types.NamespacedName{Namespace: "default", Name: "no-filter"}
+	waitForRetryDone(t, w, key)
+	if !w.IsRegistered(key) {
 		t.Fatal("expected resource registered when no filter is set")
 	}
 }
@@ -793,39 +833,399 @@ func TestAutoRegister_RetryNoDuplicateForSameKey(t *testing.T) {
 	}
 }
 
-// hungReadiness hangs in the readiness check until the context ends.
-type hungReadiness struct{ testFetcher }
+// readinessFetcher calls check with the name of the resource.
+type readinessFetcher struct {
+	testFetcher
+	check func(ctx context.Context, name string) bool
+}
 
-func (*hungReadiness) IsResourceReadyToWatch(ctx context.Context, _ types.NamespacedName) bool {
-	<-ctx.Done()
-	return false
+func (f *readinessFetcher) IsResourceReadyToWatch(ctx context.Context, key types.NamespacedName) bool {
+	return f.check(ctx, key.Name)
+}
+
+// startReadinessTest starts a watcher with the given readiness check. It must
+// run in a synctest bubble.
+func startReadinessTest(t *testing.T, check func(ctx context.Context, name string) bool) (*ExternalWatcher, *fakeInformer) {
+	t.Helper()
+	fi := &fakeInformer{}
+	w := NewExternalWatcher(&readinessFetcher{check: check}, WithLogger(logr.Discard()),
+		WithDefaultPollInterval(24*time.Hour),
+		WithAutoRegister(&fakeCache{informer: fi}, &corev1.ConfigMap{},
+			func(obj client.Object) ResourceConfig {
+				return ResourceConfig{ResourceKey: obj.(*corev1.ConfigMap).Data["id"]}
+			}))
+	q := newTestRequestQueue()
+	t.Cleanup(q.ShutDown)
+	if err := w.Start(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	return w, fi
 }
 
 // The informer calls the handlers one by one, so a readiness check that hangs
-// would block the events of every other resource.
-func TestAutoRegister_HungReadinessCheckDoesNotBlockEvents(t *testing.T) {
-	w, fi, q, _ := setupTestWatcher(t, func(client.Object) ResourceConfig {
-		return ResourceConfig{ResourceKey: "rk"}
-	})
-	defer q.ShutDown()
-	w.fetcher = &hungReadiness{}
-	w.pollTimeout = 10 * time.Millisecond
+// must not block the handler. If a check also ignores its context, it must not
+// block the checks of other resources either.
+func TestAutoRegister_HungReadinessChecksDoNotBlockOthers(t *testing.T) {
+	tests := []struct {
+		name string
+		hang func(ctx context.Context, testEnd <-chan struct{})
+	}{
+		{"stops at the deadline", func(ctx context.Context, _ <-chan struct{}) { <-ctx.Done() }},
+		{"ignores the context", func(_ context.Context, testEnd <-chan struct{}) { <-testEnd }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testEnd := make(chan struct{})
+				defer close(testEnd)
+				w, fi := startReadinessTest(t, func(ctx context.Context, name string) bool {
+					if name != "healthy" {
+						tt.hang(ctx, testEnd)
+						return false
+					}
+					return true
+				})
 
-	returned := make(chan struct{})
-	go func() {
-		fi.handler.OnAdd(newTestObj("hung"), false)
-		close(returned)
-	}()
-	select {
-	case <-returned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the Add handler is still blocked")
+				begin := time.Now()
+				for i := range maxReadinessChecks { // they take all places
+					fi.handler.OnAdd(newTestObj(fmt.Sprint("hung", i)), true)
+				}
+				synctest.Wait()
+				fi.handler.OnAdd(newTestObj("healthy"), true)
+				if got := time.Since(begin); got != 0 {
+					t.Errorf("the handlers were blocked for %v", got)
+				}
+
+				time.Sleep(DefaultPollTimeout + time.Second)
+				if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "healthy"}) {
+					t.Error("expected the healthy resource to be registered after the poll timeout")
+				}
+			})
+		})
 	}
-	key := types.NamespacedName{Namespace: "default", Name: "hung"}
-	if !isRetryPending(w, key) {
-		t.Error("expected a readiness retry after the timeout")
+}
+
+// All resources need a check after a restart. One by one is too slow, and all
+// at once is too much for the external API.
+func TestAutoRegister_ReadinessChecksRunInParallelUpToALimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const resources, checkTime = 100, time.Second
+		var running, peak atomic.Int64
+		w, fi := startReadinessTest(t, func(context.Context, string) bool {
+			peak.Store(max(peak.Load(), running.Add(1)))
+			time.Sleep(checkTime)
+			running.Add(-1)
+			return true
+		})
+		for i := range resources {
+			fi.handler.OnAdd(newTestObj(fmt.Sprint(i)), true)
+		}
+
+		time.Sleep(resources/maxReadinessChecks*checkTime + time.Millisecond)
+		w.mu.RLock()
+		defer w.mu.RUnlock()
+		if got := len(w.watchers); got != resources {
+			t.Errorf("%d resources are registered, want %d", got, resources)
+		}
+		if got := peak.Load(); got != maxReadinessChecks {
+			t.Errorf("up to %d checks ran at the same time, want %d", got, maxReadinessChecks)
+		}
+	})
+}
+
+// Events can come faster than a readiness check ends. The checks must still
+// end, and the last event must decide.
+func TestAutoRegister_EventsDuringReadinessCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := types.NamespacedName{Namespace: "default", Name: "busy"}
+		var ready atomic.Bool
+		ready.Store(true)
+		w, fi := startReadinessTest(t, func(context.Context, string) bool {
+			result := ready.Load() // an older answer, once the check ends
+			time.Sleep(10 * time.Second)
+			return result
+		})
+		obj := newTestObj("busy")
+		fi.handler.OnAdd(obj, false)
+		for range 15 {
+			time.Sleep(time.Second)
+			fi.handler.OnUpdate(obj, obj)
+		}
+		if !w.IsRegistered(key) {
+			t.Error("expected the resource to be registered while events still come")
+		}
+
+		ready.Store(false)
+		fi.handler.OnUpdate(obj, obj) // during the second check, which still says ready
+		time.Sleep(20 * time.Second)
+		if w.IsRegistered(key) {
+			t.Error("expected the last event to unregister the resource")
+		}
+	})
+}
+
+// The ID can change while a check runs, and then the answer is about the old
+// one. The watcher must not watch the new ID, which can be empty, before a new
+// check.
+func TestAutoRegister_IDChangesDuringReadinessCheck(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "vm"}
+	withID := func(id string) client.Object {
+		obj := newTestObj("vm").(*corev1.ConfigMap)
+		obj.Data = map[string]string{"id": id}
+		return obj
 	}
-	w.cancelReadinessRetry(key)
+	watchedID := func(w *ExternalWatcher) any {
+		w.mu.RLock()
+		defer w.mu.RUnlock()
+		rw, ok := w.watchers[key]
+		if !ok {
+			return "not watched"
+		}
+		id, _ := rw.currentResourceKey()
+		return id
+	}
+
+	t.Run("cleared", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var fi *fakeInformer
+			w, fi := startReadinessTest(t, func(context.Context, string) bool {
+				ready := fi.storedID(key) != ""
+				time.Sleep(10 * time.Second)
+				return ready
+			})
+			fi.handler.OnAdd(withID("old"), false)
+			time.Sleep(time.Second)
+			fi.handler.OnUpdate(withID("old"), withID(""))
+			for range 25 { // the second check ends after 20s
+				time.Sleep(time.Second)
+				if got := watchedID(w); got != "not watched" {
+					t.Fatalf("watches the ID %q before a check of it", got)
+				}
+			}
+		})
+	})
+
+	// An EventFilter often drops status updates, so no event says that the ID
+	// is there.
+	t.Run("set without an event", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var fi *fakeInformer
+			w, fi := startReadinessTest(t, func(context.Context, string) bool {
+				time.Sleep(10 * time.Second)
+				return fi.storedID(key) != ""
+			})
+			fi.handler.OnAdd(withID(""), false)
+			time.Sleep(time.Second)
+			fi.setStored(withID("new"), false)
+			time.Sleep(20 * time.Second)
+			if got := watchedID(w); got != "new" {
+				t.Errorf("watches the ID %q, want %q", got, "new")
+			}
+		})
+	})
+}
+
+// Checks of resources that are not ready can all run until the poll timeout,
+// for example when an endpoint is down. They repeat, so they must not make new
+// resources wait.
+func TestAutoRegister_RetriesDoNotDelayEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, fi := startReadinessTest(t, func(ctx context.Context, name string) bool {
+			if name != "healthy" {
+				<-ctx.Done()
+				return false
+			}
+			return true
+		})
+		w.autoRegister.retryConfig.MaxInterval = time.Second
+		for i := range 5 * maxReadinessChecks {
+			fi.handler.OnAdd(newTestObj(fmt.Sprint("down", i)), true)
+		}
+		time.Sleep(time.Hour) // all of them only retry now
+
+		fi.handler.OnAdd(newTestObj("healthy"), false)
+		synctest.Wait()
+		if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "healthy"}) {
+			t.Error("expected the new resource to be registered at once")
+		}
+	})
+}
+
+// A check that waits for its turn must not run for a deleted resource.
+func TestAutoRegister_DeleteWhileReadinessCheckWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := types.NamespacedName{Namespace: "default", Name: "deleted"}
+		w, fi := startReadinessTest(t, func(_ context.Context, name string) bool {
+			if name == "deleted" {
+				t.Error("checked a deleted resource")
+			}
+			time.Sleep(10 * time.Second)
+			return true
+		})
+		for i := range maxReadinessChecks {
+			fi.handler.OnAdd(newTestObj(fmt.Sprint("slow", i)), true)
+		}
+		synctest.Wait()
+		fi.handler.OnAdd(newTestObj("deleted"), true)
+		synctest.Wait()
+		fi.handler.OnDelete(newTestObj("deleted"))
+
+		// The wait must also end at once, and not free the place of another check.
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		begin := time.Now()
+		w.acquireReadinessCheck(cancelled)()
+		if got := time.Since(begin); got != 0 {
+			t.Errorf("the wait ended %v after the cancel", got)
+		}
+		if got := len(w.autoRegister.checks); got != maxReadinessChecks {
+			t.Errorf("%d checks run, want %d", got, maxReadinessChecks)
+		}
+		time.Sleep(time.Minute)
+		if isRetryPending(w, key) {
+			t.Error("expected no check to be pending for the deleted resource")
+		}
+	})
+}
+
+// The last retry must not give up if an event came while it ran.
+func TestAutoRegister_EventDuringLastRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var ready atomic.Bool
+		w, fi := startReadinessTest(t, func(context.Context, string) bool {
+			result := ready.Load()
+			time.Sleep(time.Second)
+			return result
+		})
+		noJitter := 0.0
+		w.autoRegister.retryConfig = ReadinessRetryConfig{
+			InitialInterval: 10 * time.Second, MaxInterval: 10 * time.Second, MaxRetries: 1, Jitter: &noJitter,
+		}
+		obj := newTestObj("late")
+		fi.handler.OnAdd(obj, false)         // check from 0s to 1s
+		time.Sleep(11500 * time.Millisecond) // the only retry runs from 11s to 12s
+		ready.Store(true)
+		fi.handler.OnUpdate(obj, obj)
+		time.Sleep(time.Minute)
+		if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "late"}) {
+			t.Error("expected the event to start one more check")
+		}
+	})
+}
+
+// A poll that finds the resource not ready has just checked it. The next check
+// must wait for the backoff.
+func TestAutoRegister_UnregisterByPollWaitsBeforeNextCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := types.NamespacedName{Namespace: "default", Name: "vm"}
+		var checks atomic.Int64
+		w, fi := startReadinessTest(t, func(context.Context, string) bool {
+			checks.Add(1)
+			return true
+		})
+		fi.handler.OnAdd(newTestObj("vm"), false)
+		synctest.Wait()
+		w.mu.RLock()
+		rw := w.watchers[key]
+		w.mu.RUnlock()
+
+		w.unregisterUntilReady(rw)
+		time.Sleep(w.autoRegister.retryConfig.InitialInterval - time.Second)
+		if got := checks.Load(); got != 1 {
+			t.Errorf("%d checks before the backoff interval ended, want 1", got)
+		}
+		time.Sleep(time.Minute)
+		if !w.IsRegistered(key) {
+			t.Error("expected the resource to be registered after the backoff")
+		}
+	})
+}
+
+// Delete and Unregister must also win against a check that already runs.
+func TestAutoRegister_StopDuringReadinessCheck(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "stopped"}
+	stops := map[string]func(*ExternalWatcher, *fakeInformer){
+		"delete":     func(_ *ExternalWatcher, fi *fakeInformer) { fi.handler.OnDelete(newTestObj("stopped")) },
+		"unregister": func(w *ExternalWatcher, _ *fakeInformer) { w.Unregister(key) },
+	}
+	for name, stop := range stops {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, fi := startReadinessTest(t, func(context.Context, string) bool {
+					time.Sleep(10 * time.Second)
+					return true
+				})
+				obj := newTestObj("stopped")
+				fi.handler.OnAdd(obj, false)
+				time.Sleep(time.Second)
+				fi.handler.OnUpdate(obj, obj) // asks for one more check
+				stop(w, fi)
+				time.Sleep(time.Hour)
+				if w.IsRegistered(key) || isRetryPending(w, key) {
+					t.Error("expected the resource to stay unregistered until its next event")
+				}
+			})
+		})
+	}
+}
+
+// A cancelled check can still end much later. Its answer is about a deleted
+// resource and must not stop the watcher of a new one with the same name.
+func TestAutoRegister_CancelledCheckDoesNotUnregister(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var checks atomic.Int64
+		w, fi := startReadinessTest(t, func(context.Context, string) bool {
+			if checks.Add(1) == 1 {
+				time.Sleep(10 * time.Second) // ignores its context
+				return false
+			}
+			return true
+		})
+		obj := newTestObj("recreated")
+		fi.handler.OnAdd(obj, false)
+		time.Sleep(time.Second)
+		fi.handler.OnDelete(obj)
+		fi.handler.OnAdd(obj, false)
+		time.Sleep(20 * time.Second)
+		if !w.IsRegistered(types.NamespacedName{Namespace: "default", Name: "recreated"}) {
+			t.Error("expected the new resource to stay registered")
+		}
+	})
+}
+
+func TestAutoRegister_RetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fi := &fakeInformer{}
+		begin := time.Now()
+		var checks []time.Duration
+		noJitter := 0.0
+		w := NewExternalWatcher(&readinessFetcher{check: func(context.Context, string) bool {
+			checks = append(checks, time.Since(begin))
+			return false
+		}}, WithLogger(logr.Discard()), WithAutoRegister(&fakeCache{informer: fi}, &corev1.ConfigMap{}, nil,
+			AutoRegisterWithReadinessRetry(ReadinessRetryConfig{
+				InitialInterval: 10 * time.Second, MaxInterval: 40 * time.Second, MaxRetries: 4, Jitter: &noJitter,
+			})))
+		q := newTestRequestQueue()
+		defer q.ShutDown()
+		if err := w.Start(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+		obj := newTestObj("slow")
+		fi.handler.OnAdd(obj, false)
+		time.Sleep(35 * time.Second)
+		fi.handler.OnUpdate(obj, obj) // starts the backoff and the retries again
+		time.Sleep(time.Hour)
+		synctest.Wait()
+
+		want := []time.Duration{0, 10, 30, 35, 45, 65, 105, 145}
+		for i := range want {
+			want[i] *= time.Second
+		}
+		if !slices.Equal(checks, want) {
+			t.Errorf("checks at %v, want %v", checks, want)
+		}
+	})
 }
 
 func TestAutoRegister_RetryCancelledOnDelete(t *testing.T) {
@@ -878,17 +1278,16 @@ func TestAutoRegister_RetryCancelledWhenUpdateMakesReady(t *testing.T) {
 		t.Fatal("expected retry pending after Add")
 	}
 
-	// Mark ready and send Update — should register via Update handler and cancel retry.
+	// Mark ready and send Update — the retry must check again and register.
 	fetcher.mu.Lock()
 	fetcher.ready = true
 	fetcher.mu.Unlock()
 	fi.handler.OnUpdate(obj, obj)
+	waitForRetryDone(t, w, key)
 
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered after Update when ready")
 	}
-
-	waitForRetryDone(t, w, key)
 }
 
 func TestAutoRegister_RetryCancelledOnShutdown(t *testing.T) {
@@ -920,6 +1319,7 @@ func TestAutoRegister_RetryCancelledOnShutdown(t *testing.T) {
 				MaxInterval:     20 * time.Millisecond,
 				MaxRetries:      0,
 			},
+			checks:  make(chan struct{}, maxReadinessChecks),
 			retries: make(map[types.NamespacedName]*readinessRetry),
 		},
 	}
@@ -997,6 +1397,7 @@ func TestAutoRegister_RetryOnUpdateNotRegistered(t *testing.T) {
 
 	// Send an Update event for a resource that was never registered.
 	fi.handler.OnUpdate(obj, obj)
+	waitForFailedCheck(t, fetcher)
 
 	if w.IsRegistered(key) {
 		t.Fatal("expected resource not registered when not ready")
@@ -1039,6 +1440,7 @@ func TestAutoRegister_ManualUnregisterAllowedWhenAutoRegisterEnabled(t *testing.
 	fi.handler.OnAdd(obj, false)
 
 	key := types.NamespacedName{Namespace: "default", Name: "auto-registered"}
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered via auto-register")
 	}
@@ -1052,6 +1454,7 @@ func TestAutoRegister_ManualUnregisterAllowedWhenAutoRegisterEnabled(t *testing.
 
 	// Auto-register should re-register on the next informer Update event.
 	fi.handler.OnUpdate(obj, obj)
+	waitForRetryDone(t, w, key)
 
 	if !w.IsRegistered(key) {
 		t.Fatal("expected auto-register to re-register the resource on update event")
@@ -1097,6 +1500,7 @@ func TestAutoRegister_RetryScheduledWhenUpdateMakesUnready(t *testing.T) {
 	key := types.NamespacedName{Namespace: "default", Name: "blipping"}
 
 	fi.handler.OnAdd(obj, false)
+	waitForRetryDone(t, w, key)
 	if !w.IsRegistered(key) {
 		t.Fatal("expected resource to be registered on Add when ready")
 	}
@@ -1107,9 +1511,7 @@ func TestAutoRegister_RetryScheduledWhenUpdateMakesUnready(t *testing.T) {
 	fetcher.mu.Unlock()
 	fi.handler.OnUpdate(obj, obj)
 
-	if w.IsRegistered(key) {
-		t.Fatal("expected resource to be unregistered once no longer ready")
-	}
+	waitFor(t, "the resource to be unregistered", func() bool { return !w.IsRegistered(key) })
 	if !isRetryPending(w, key) {
 		t.Fatal("expected a readiness retry to be scheduled after unregistering")
 	}
@@ -1180,7 +1582,7 @@ func TestAutoRegister_FinishedRetryKeepsNewerRetry(t *testing.T) {
 		calls++
 		if calls == 2 {
 			w.cancelReadinessRetry(key)
-			w.startReadinessRetry(context.Background(), key)
+			w.startReadinessRetry(context.Background(), key, false)
 		}
 		return false
 	}
@@ -1266,6 +1668,7 @@ func TestAutoRegister_NotFoundOnStaleKeyFollowsLatestObject(t *testing.T) {
 	key := types.NamespacedName{Namespace: "default", Name: "repointed"}
 
 	fi.handler.OnAdd(oldObj, false)
+	waitForRetryDone(t, w, key)
 	fi.handler.OnUpdate(oldObj, newObj)
 	oldRemoved.Store(true)
 
@@ -1332,6 +1735,7 @@ func TestAutoRegister_ClearedIDWaitsUntilReady(t *testing.T) {
 	obj := newTestObj("reprovisioned").(*corev1.ConfigMap)
 	obj.Data = map[string]string{"id": "old"}
 	fi.handler.OnAdd(obj, false)
+	waitForRetryDone(t, w, key)
 
 	cleared := obj.DeepCopy()
 	cleared.Data["id"] = ""
@@ -1356,8 +1760,8 @@ func TestAutoRegister_ClearedIDWaitsUntilReady(t *testing.T) {
 	}
 }
 
-// A retry that already saw the resource as ready must not register it after
-// an update made it not ready.
+// An update can make the resource not ready while a check that saw it as ready
+// is about to register it. The resource must not stay registered.
 func TestAutoRegister_NotReadyUpdateBeatsPendingRetry(t *testing.T) {
 	inExtractor, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -1406,7 +1810,7 @@ func TestAutoRegister_RetryStopsWhenResourceIsDeleted(t *testing.T) {
 	fetcher.mu.Unlock()
 	key := types.NamespacedName{Namespace: "default", Name: "deleted"}
 
-	w.startReadinessRetry(t.Context(), key) // the cache has no such object
+	w.startReadinessRetry(t.Context(), key, false) // the cache has no such object
 
 	waitForRetryDone(t, w, key)
 }
