@@ -524,7 +524,7 @@ Notes:
 - `LastDrift` gives the result of the last poll. It does not tell you what started this reconcile. After you fix drift, it stays set until the next poll. A CR update in that time also sees it.
 - So one drift can cause more than one Event. If the text is the same, Kubernetes keeps one Event and increases its count.
 - `DriftInfo.Diff` is produced by the configured `StateComparator.Diff`. The default `DeepEqualComparator` uses `cmp.Diff` with the same `cmp.Options` it uses for `HasDrifted`, so the diff respects any `IgnoreFields`/`SortSlices` you pass in.
-- The watcher clears the entry on the next poll where the states match again.
+- The watcher clears the entry on the next poll that finds the resource, if the states match again or `GetDesiredState` returns `nil, nil`.
 
 ## 8. Reacting to a removed external resource (optional)
 
@@ -554,4 +554,8 @@ Notes:
 
 - The reconcile repeats on every poll until the resource is back, which also retries a failed recreate. Record the removal in a status condition, not a new Event on each reconcile.
 - `UpdateResourceStatus` doesn't run while the resource is missing, so `.status` keeps its last-seen values until your reconciler updates it.
-- `DriftInfo.Reason` tells you the last observation, not the current state, so `LastDrift` clears only after a poll finds the resource and its state matches, or after the `ResourceKey` changes.
+- `DriftInfo.Reason` tells you the last observation, not the current state. `LastDrift` clears only in these cases:
+  - A poll finds the resource, and its state matches.
+  - A poll finds the resource, and `GetDesiredState` returns `nil, nil`.
+  - The `ResourceKey` changes.
+  - The resource is unregistered, by you or by auto-register.

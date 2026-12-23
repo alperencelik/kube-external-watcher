@@ -307,7 +307,8 @@ func (w *ExternalWatcher) IsRegistered(key types.NamespacedName) bool {
 //
 // The watcher clears the entry when a later poll finds the states matching
 // again. Until that poll, a reconcile for any other reason also sees the
-// drift, even if it is already fixed. It also clears the entry when the
+// drift, even if it is already fixed. It also clears the entry when a poll
+// finds the resource but GetDesiredState returned nil, nil, and when the
 // ResourceKey changes, because the drift was about the previous external
 // resource. Goroutine-safe.
 func (w *ExternalWatcher) LastDrift(key types.NamespacedName) (DriftInfo, bool) {
