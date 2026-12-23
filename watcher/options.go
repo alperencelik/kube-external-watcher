@@ -77,6 +77,34 @@ func WithPollTimeout(d time.Duration) Option {
 	}
 }
 
+// defaultMaxPollBackoff is the same as the default MaxInterval of
+// ReadinessRetryConfig.
+const defaultMaxPollBackoff = 10 * time.Minute
+
+// WithMaxPollBackoff sets the longest wait between two polls of a resource while
+// its polls fail. Defaults to 10 minutes; pass 0 to turn the backoff off. A
+// resource with a longer poll interval keeps its interval.
+//
+// A poll fails if FetchExternalResource or TransformExternalState returns an
+// error or panics. ErrExternalResourceNotFound and ErrInProgress are answers and
+// not failures.
+//
+// After the first failed poll, the wait is still the poll interval. After that,
+// the longest wait is the poll interval plus the time since the first failed
+// poll, but not more than d. It about doubles with each failed poll. The real wait is
+// random: at least half of the longest wait, and never less than the poll
+// interval. With WithPollJitter(0), it is always the longest wait.
+//
+// The first answer of the external API ends the backoff. A new PollInterval or
+// ResourceKey does the same. After an outage, the watcher finds drift at the
+// next poll, so up to d later. Call PollNow if you know that the external API
+// works again.
+func WithMaxPollBackoff(d time.Duration) Option {
+	return func(w *ExternalWatcher) {
+		w.maxPollBackoff = d
+	}
+}
+
 // withTimeout is context.WithTimeout, where a non-positive d means no limit.
 // It also logs stuckMsg as an error if the work still runs at twice the limit,
 // because nothing else would show that a fetcher method ignores its context.

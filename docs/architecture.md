@@ -52,8 +52,8 @@ One goroutine per registered resource:
 1. Initial poll after a short random delay, so that a restart does not call the external API for all resources at once. The delay is at most 3 seconds with the default `WithPollJitter`. A higher factor spreads the calls more. A factor of 0 removes the delay.
 2. Loop: wait `pollInterval` (stretched by a random jitter of up to `WithPollJitter` factor) → `GetDesiredState` → `FetchExternalResource` → `TransformExternalState` → `HasDrifted(desired, transformed)` → enqueue `reconcile.Request` on the controller's workqueue if drifted. If `GetDesiredState` returns `nil, nil`, the poll skips the transform and the comparison.
 3. One poll can take at most `WithPollTimeout` (default: 1 minute). After that, the context of the fetcher ends and the poll fails like any other error. Pass this context to your external API calls. The limit cannot stop a call that ignores the context. The watcher logs an error if such a call still runs after twice the limit. The same limit and log apply to `IsResourceReadyToWatch` in auto-register.
-4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues.
-5. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A fetcher that never returns the sentinel behaves as before.
+4. Fetch/transform/compare errors logged, do not trigger reconciliation, loop continues. After fetch and transform errors, the next wait can be longer. See [Backoff after failed polls](#backoff-after-failed-polls).
+5. The exception is `ErrExternalResourceNotFound` from `FetchExternalResource`. The poll skips the status update and the comparison, records a `DriftInfo` with `DriftReasonNotFound`, and enqueues a `reconcile.Request`. It repeats on every poll until the resource is back. A different error for a missing resource is a failed poll: the watcher reports nothing and polls less often.
 6. `ErrInProgress` from `GetDesiredState`, `FetchExternalResource` or `TransformExternalState` means that a wanted change is not complete. The poll compares nothing, reports no drift, logs no error and keeps `LastDrift`. Only an old `DriftReasonNotFound` goes away, if the poll finds the resource again. It counts as `in_progress` in the metric `kube_external_watcher_poll_total`. If `GetDesiredState` returns it, the poll still fetches the resource and runs `UpdateResourceStatus`. It does not report a missing resource, because the change can be a replacement.
 7. `PollNow(key)` starts one more poll 1 to 2 seconds later. See [PollNow](#pollnow).
 
@@ -75,6 +75,7 @@ The `PollInterval` can also change at any time. The new value applies immediatel
 - The random part spreads the polls if many resources get a call at the same time. With `WithPollJitter(0)`, the wait is exactly 1 second.
 - Calls at the same moment share one or two polls. A call during a poll causes one more poll.
 - The poll restarts the poll interval.
+- It also works during a [backoff](#backoff-after-failed-polls).
 
 **What happens in a loop:**
 
@@ -85,6 +86,67 @@ A poll can start a reconcile that calls `PollNow` again. The cause can be drift 
 - The resource is not registered, or auto-register still waits for `IsResourceReadyToWatch`.
 - This replica does not poll. Without `EnableWarmup`, only the leader polls.
 - The first poll of the resource did not start yet. That poll comes soon and keeps its random delay. It can still read the old status. Then the next regular poll does the comparison. With `WithPollJitter(0)`, one more poll can follow the first one.
+
+### Backoff after failed polls
+
+If the external API fails, the watcher polls the resource less often. This is on by default. Other resources keep their interval.
+
+**How long is the wait?**
+
+- After the first failed poll: the poll interval. So one failed poll changes nothing.
+- After that, the longest wait is the poll interval plus the time since the first failed poll. It about doubles with each failed poll.
+- The maximum is 10 minutes. A longer poll interval never changes.
+- The real wait is random: at least half of the longest wait. It is never shorter than the poll interval.
+- The normal jitter comes on top: up to 10% of the poll interval.
+
+Example with a poll interval of 30 seconds:
+
+| The API fails for | Next poll after |
+|---|---|
+| 0 seconds (first failed poll) | 30 seconds |
+| 30 seconds | 30 seconds to 1 minute |
+| 2 minutes | 1 minute 15 seconds to 2.5 minutes |
+| 10 minutes or more | 5 to 10 minutes |
+
+With `WithPollJitter(0)`, the wait is not random. It is always the longest wait. If the calls fail at once, that is 30 seconds, then 1, 2, 4, 8, 10 and 10 minutes.
+
+**What is a failed poll?**
+
+| Result of the poll | Effect |
+|---|---|
+| Error, timeout or panic in `FetchExternalResource` or `TransformExternalState` | The wait gets longer |
+| Any answer: a state, `ErrExternalResourceNotFound` or `ErrInProgress` | The backoff ends |
+| The API gave a state, but the comparator or `UpdateResourceStatus` fails | The backoff ends |
+| Error or panic in `GetDesiredState` | No change, because the poll did not call the API |
+
+A new `PollInterval` or `ResourceKey` also ends the backoff. Then the next poll comes at the normal time, or in 3 seconds or less if that time is over.
+
+**After an outage:**
+
+- The watcher finds drift at the next poll. This can take up to 10 minutes.
+- Do you know that the API works again? Call [`PollNow`](#pollnow).
+- Is 10 minutes too long for you? Use `WithMaxPollBackoff(2*time.Minute)`.
+- Do you want no backoff? Use `WithMaxPollBackoff(0)`.
+
+**How to see it:** the error log of a failed poll shows the next wait as `retryIn` (not after a panic).
+
+**Check your alerts.** Resources that fail are polled less often, so they also give fewer errors.
+
+Alert for one resource: the range must be longer than the longest wait. Use 15 minutes with the default options, or twice the poll interval if that is longer. With 5 minutes, the alert goes on and off.
+
+```promql
+increase(kube_external_watcher_poll_total{result=~"error|panic"}[15m]) > 0
+```
+
+Alert for many resources: do not divide all errors by all polls. That value gets small if only some resources fail. Count the resources where most polls fail:
+
+```promql
+count(
+  sum by (namespace, name) (increase(kube_external_watcher_poll_total{result=~"error|panic"}[15m]))
+  / sum by (namespace, name) (increase(kube_external_watcher_poll_total[15m]))
+  > 0.5
+)
+```
 
 ### Event Bridge
 

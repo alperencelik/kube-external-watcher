@@ -147,9 +147,10 @@
       },
       "title": "Poll Error Rate",
       "type": "stat",
+      "description": "Mean error rate of all resources in the last 15 minutes. Each resource counts the same, because resources that fail are polled less often.",
       "targets": [
         {
-          "expr": "sum(rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\", result=~\"error|panic\"}[$__rate_interval])) / sum(rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "expr": "sum(sum by (controller, namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\", result=~\"error|panic\"}[15m])) / (sum by (controller, namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[15m])) > 0)) / count(sum by (controller, namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[15m])) > 0)",
           "legendFormat": "Error %",
           "refId": "A"
         }
@@ -616,7 +617,7 @@
           "refId": "Polls"
         },
         {
-          "expr": "sum by (namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\", result=~\"error|panic\"}[$__rate_interval])) / sum by (namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "expr": "sum by (namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\", result=~\"error|panic\"}[15m])) / sum by (namespace, name) (rate(kube_external_watcher_poll_total{job=~\"$job\", controller=~\"$controller\"}[15m]))",
           "format": "table",
           "instant": true,
           "legendFormat": "",

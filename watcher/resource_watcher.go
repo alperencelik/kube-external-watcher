@@ -65,7 +65,8 @@ type resourceWatcher struct {
 	// or zero. The mutex of ExternalWatcher guards it.
 	rejectedInterval time.Duration
 
-	// intervalChanged wakes up run after pollInterval changed.
+	// intervalChanged wakes up run after pollInterval changed. A new resourceKey
+	// does it too, because it ends a backoff.
 	intervalChanged chan struct{}
 
 	// pollRequested wakes up run after a PollNow call.
@@ -77,6 +78,15 @@ type resourceWatcher struct {
 
 	// pollTimeout limits one poll. Zero means no limit.
 	pollTimeout time.Duration
+
+	// failingSince is the end of the first failed poll since the last answer of
+	// the external API, or zero. backoff is the time that the last failed poll
+	// adds to pollInterval. Only the goroutine of run uses them.
+	failingSince time.Time
+	backoff      time.Duration
+
+	// maxBackoff limits pollInterval plus backoff.
+	maxBackoff time.Duration
 
 	// driftMu protects lastDrift. It is separate from mu so that callers
 	// of LastDrift do not contend with poll-interval updates. When both are
@@ -142,6 +152,10 @@ func (rw *resourceWatcher) updateConfig(resourceKey any, pollInterval time.Durat
 		return
 	}
 	rw.pollInterval = pollInterval
+	rw.signalIntervalChanged()
+}
+
+func (rw *resourceWatcher) signalIntervalChanged() {
 	select {
 	case rw.intervalChanged <- struct{}{}:
 	default: // run did not see the last change yet and will read this value
@@ -149,7 +163,8 @@ func (rw *resourceWatcher) updateConfig(resourceKey any, pollInterval time.Durat
 }
 
 // setResourceKey points the watcher at resourceKey. A new key drops the
-// recorded drift, because that drift is about the previous resource.
+// recorded drift and ends a backoff, because both are about the previous
+// resource.
 func (rw *resourceWatcher) setResourceKey(resourceKey any) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
@@ -160,6 +175,7 @@ func (rw *resourceWatcher) setResourceKey(resourceKey any) {
 	rw.resourceKey = resourceKey
 	rw.keyGen++
 	rw.clearLastDrift()
+	rw.signalIntervalChanged()
 }
 
 // currentResourceKey returns the resource key and its generation.
@@ -231,6 +247,7 @@ func (rw *resourceWatcher) run(ctx context.Context) {
 			next = lastPoll.Add(rw.nextDelay())
 			extra.polled(start)
 		case <-rw.intervalChanged:
+			rw.endBackoff()
 			// Wait for the rest of the new interval. If the poll is already
 			// due, still spread it: many CRs can change at the same time.
 			next = time.Now().Add(max(rw.nextDelay()-time.Since(lastPoll), rw.initialDelay()))
@@ -244,15 +261,16 @@ func (rw *resourceWatcher) run(ctx context.Context) {
 	}
 }
 
-// nextDelay returns the poll interval, stretched by the jitter.
+// nextDelay returns the poll interval, stretched by the jitter. After failed
+// polls it adds the time of the backoff.
 func (rw *resourceWatcher) nextDelay() time.Duration {
 	interval := rw.currentPollInterval()
 	if rw.jitter <= 0 {
 		// wait.Jitter treats a non-positive factor as 1.0, so only call it
 		// when jitter is actually enabled.
-		return interval
+		return interval + rw.backoff
 	}
-	return wait.Jitter(interval, rw.jitter)
+	return wait.Jitter(interval, rw.jitter) + rw.backoff
 }
 
 // initialDelay returns a random delay for the first poll. At startup all
@@ -289,13 +307,45 @@ func (rw *resourceWatcher) describeDrift(desired, actual any) (diff string) {
 	return rw.comparator.Diff(desired, actual)
 }
 
+// startBackoff notes a failed poll. It returns the wait until the next poll, for
+// the log.
+//
+// The longest wait is the poll interval plus the time since the first failure.
+// So it about doubles with each failed poll. A count of the failures would do the
+// same, but each failed poll for PollNow would also double it.
+//
+// With jitter, the wait is random between half of the longest wait and all of it.
+// The normal jitter is too small here: if an API fails at regular times, polls
+// that always wait the same time can meet each failure.
+func (rw *resourceWatcher) startBackoff() (retryIn string) {
+	if rw.failingSince.IsZero() {
+		rw.failingSince = time.Now()
+	}
+	interval := rw.currentPollInterval()
+	next := max(interval, min(interval+time.Since(rw.failingSince), rw.maxBackoff))
+	if rw.jitter > 0 {
+		next = max(interval, wait.Jitter(next/2, 1))
+	}
+	rw.backoff = next - interval
+	return next.Round(time.Millisecond).String()
+}
+
+// endBackoff notes that the external API gave an answer.
+func (rw *resourceWatcher) endBackoff() {
+	rw.failingSince, rw.backoff = time.Time{}, 0
+}
+
 func (rw *resourceWatcher) poll(ctx context.Context) {
 	ns, name := rw.key.Namespace, rw.key.Name
+	waiting := false // for a usable answer of the external API
 
 	// Contain panics from user code (fetcher, comparator) to this cycle
 	// instead of letting them kill the process.
 	defer recoverPanic(rw.logger, "recovered from panic during poll cycle", func() {
 		rw.metrics.incPollTotal(ns, name, "panic")
+		if waiting {
+			rw.startBackoff()
+		}
 	})
 
 	// One limit for the whole poll, not one per call: the external resource
@@ -307,12 +357,14 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	desired, err := rw.fetcher.GetDesiredState(ctx, rw.key)
 	inProgress := errors.Is(err, ErrInProgress)
 	if err != nil && !inProgress {
+		// This tells nothing about the external API, so the backoff stays.
 		rw.logger.Error(err, "failed to fetch desired state")
 		rw.metrics.incPollTotal(ns, name, "error")
 		return
 	}
 
 	polledKey, keyGen := rw.currentResourceKey()
+	waiting = true
 	fetchStart := time.Now()
 	rawExternal, err := rw.fetcher.FetchExternalResource(ctx, polledKey)
 	rw.metrics.observeFetchDuration(ns, name, time.Since(fetchStart))
@@ -330,10 +382,11 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 			return
 		}
 		if notFound {
+			waiting = false
 			rw.handleNotFound(ctx, polledKey, keyGen)
 			return
 		}
-		rw.logger.Error(err, "failed to fetch external resource state")
+		rw.logger.Error(err, "failed to fetch external resource state", "retryIn", rw.startBackoff())
 		rw.metrics.incFetchExternalErrors(ns, name)
 		rw.metrics.incPollTotal(ns, name, "error")
 		return
@@ -347,6 +400,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 	}
 	if desired == nil {
 		// Nothing to compare: the fetcher skips drift detection for this one.
+		rw.endBackoff()
 		rw.clearLastDrift()
 		rw.metrics.incPollTotal(ns, name, "success")
 		return
@@ -358,10 +412,14 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		rw.logger.Error(err, "failed to transform external state")
+		// Also a backoff, because a fetcher can read the answer of the external
+		// API only here.
+		rw.logger.Error(err, "failed to transform external state", "retryIn", rw.startBackoff())
 		rw.metrics.incPollTotal(ns, name, "error")
 		return
 	}
+	waiting = false
+	rw.endBackoff()
 
 	drifted, err := rw.comparator.HasDrifted(desired, actual)
 	if err != nil {
@@ -391,6 +449,7 @@ func (rw *resourceWatcher) poll(ctx context.Context) {
 // poll found the resource (exists): a reconciler that still sees it can create
 // the resource a second time.
 func (rw *resourceWatcher) skipInProgress(exists bool) {
+	rw.endBackoff()
 	if d, ok := rw.getLastDrift(); ok && exists && d.Reason == DriftReasonNotFound {
 		rw.clearLastDrift() // only this goroutine records drift, so it is still d
 	}
@@ -429,6 +488,7 @@ func (rw *resourceWatcher) reportDrift(keyGen uint64, info DriftInfo) {
 // reaching us, and reporting that as a removal would repeat on every poll.
 func (rw *resourceWatcher) handleNotFound(ctx context.Context, polledKey any, keyGen uint64) {
 	ns, name := rw.key.Namespace, rw.key.Name
+	rw.endBackoff()
 
 	if rw.resolveKey != nil {
 		latest, err := rw.resolveKey(ctx)
